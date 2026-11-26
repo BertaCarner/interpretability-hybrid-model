@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import deque
 from pathlib import Path
 
 import torch
@@ -81,6 +82,77 @@ def _logit_diff_batch(
 
 
 # ---------------------------------------------------------------------------
+# Formation checkpoints (Q2)
+# ---------------------------------------------------------------------------
+
+# The jump in accuracy can take only ~300 steps (MAMA: 2.6% at step 600,
+# 99% at step 900), so a regular grid of checkpoints puts one or two points
+# on it. Around the jump a checkpoint is also kept every `dense_every` steps:
+# from `lookback` steps before accuracy starts to rise until `tail` steps
+# after it is near 100%. The rise is only known once it has started, so the
+# most recent states are held in memory and written out when it is detected.
+DENSE_START_ACC = 0.05   # chance is 1/64 ≈ 0.016; 0.05 is far above noise on 1,000 examples
+DENSE_END_ACC = 0.95
+DENSE_LOOKBACK = 500
+DENSE_TAIL = 500
+DENSE_MAX_WINDOW = 4000  # bound on the dense part if accuracy never reaches DENSE_END_ACC
+
+
+class FormationCheckpointer:
+    """Writes formation checkpoints: every `every` steps (and step 1), plus
+    every `dense_every` steps in a window around the jump in accuracy."""
+
+    def __init__(self, fdir: Path, run_name: str, every: int, dense_every: int = 0,
+                 lookback: int = DENSE_LOOKBACK, tail: int = DENSE_TAIL,
+                 max_window: int = DENSE_MAX_WINDOW):
+        self.fdir, self.run_name = Path(fdir), run_name
+        self.every, self.dense_every = every, dense_every
+        self.tail, self.max_window = tail, max_window
+        self.buffer = (deque(maxlen=max(lookback // dense_every, 1))
+                       if dense_every > 0 else None)
+        self.start: int | None = None   # first step of the dense window
+        self.until: int | None = None   # last step of the dense window
+
+    def _write(self, step: int, state: dict) -> None:
+        self.fdir.mkdir(parents=True, exist_ok=True)
+        torch.save(state, self.fdir / f"{self.run_name}_step{step:06d}.pt")
+
+    def on_val(self, step: int, val_acc: float) -> None:
+        """Call after each validation; opens and closes the dense window."""
+        if not self.dense_every:
+            return
+        if self.start is None and val_acc >= DENSE_START_ACC:
+            self.start = self.buffer[0][0] if self.buffer else step
+            self.until = step + self.max_window
+            for s, state in self.buffer:
+                self._write(s, state)
+            self.buffer.clear()
+            print(f"  accuracy is rising: formation checkpoints every "
+                  f"{self.dense_every} steps from step {self.start}", flush=True)
+        if self.start is not None and val_acc >= DENSE_END_ACC:
+            self.until = min(self.until, step + self.tail)
+
+    def on_step(self, step: int, model: nn.Module) -> None:
+        """Call once per training step, after the validation for that step."""
+        if self.every > 0 and (step % self.every == 0 or step == 1):
+            self._write(step, model.state_dict())
+            return
+        if not self.dense_every or step % self.dense_every:
+            return
+        if self.start is None:
+            self.buffer.append((step, {k: v.detach().to("cpu", copy=True)
+                                       for k, v in model.state_dict().items()}))
+        elif step <= self.until:
+            self._write(step, model.state_dict())
+
+    def window(self, n_steps: int) -> list[int] | None:
+        """[first, last] step of the dense window, or None if it never opened."""
+        if self.start is None:
+            return None
+        return [self.start, min(self.until, n_steps)]
+
+
+# ---------------------------------------------------------------------------
 # Training
 # ---------------------------------------------------------------------------
 
@@ -101,6 +173,7 @@ def train(
     log_every: int = 50,
     seed: int = 42,
     ckpt_every: int = 0,          # >0 → save formation checkpoints every N steps
+    ckpt_dense_every: int = 0,    # >0 → also every N steps around the accuracy jump
     min_dist: int | None = None,  # induction distance range for training data
     max_dist: int | None = None,
     online_data: bool = True,     # fresh batch per step (prevents memorisation)
@@ -163,6 +236,9 @@ def train(
 
     log: list[dict] = []
     best_val_acc = 0.0
+    formation_ckpts = FormationCheckpointer(ckpt_dir / "formation", run_name,
+                                            every=ckpt_every,
+                                            dense_every=ckpt_dense_every)
     t0 = time.time()
     model.train()
 
@@ -254,12 +330,9 @@ def train(
                 best_val_acc = val_acc
                 torch.save(model.state_dict(), ckpt_dir / f"{run_name}_best.pt")
 
-        # Formation checkpoints (Q2): dense early, sparser later is handled
-        # by the caller choosing ckpt_every; step 1 always saved.
-        if ckpt_every > 0 and (step % ckpt_every == 0 or step == 1):
-            fdir = ckpt_dir / "formation"
-            fdir.mkdir(exist_ok=True)
-            torch.save(model.state_dict(), fdir / f"{run_name}_step{step:06d}.pt")
+            formation_ckpts.on_val(step, val_acc)
+
+        formation_ckpts.on_step(step, model)
 
     torch.save(model.state_dict(), ckpt_dir / f"{run_name}_final.pt")
 
@@ -267,6 +340,7 @@ def train(
         "run_name": run_name,
         "n_steps": n_steps,
         "best_val_acc": best_val_acc,
+        "formation_dense_window": formation_ckpts.window(n_steps),
         "log": log,
     }
     (rdir / f"{run_name}_train_log.json").write_text(json.dumps(results, indent=2))

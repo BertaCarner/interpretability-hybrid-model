@@ -63,8 +63,12 @@ settings choose *Accelerator → GPU* and turn *Internet* on, then:
 !git clone https://github.com/BertaCarner/interpretability-hybrid-model.git
 %cd interpretability-hybrid-model
 !python run_all.py --phase all --seeds 42
-!zip -qr /kaggle/working/outputs.zip results figures -x "results/checkpoints/*"
+!zip -qr /kaggle/working/outputs.zip results figures -x "results/checkpoints/formation/*"
 ```
+
+The zip keeps the final and best checkpoints (2 MB each) so analyses can be
+re-run without a GPU, and leaves out the formation checkpoints (several
+hundred MB).
 
 Check the first lines of the output before leaving it running:
 
@@ -105,6 +109,12 @@ Mamba layers), `K`, `V`, `attn_out` (attention layers).
 **Formation (Q2).** The plots show the patching effect in logits, not the
 recovery fraction. Before the model has learned anything there is almost no
 logit difference to recover, so a fraction would divide by nearly zero.
+
+Checkpoints are saved every 250 steps, and every 25 steps around the jump in
+accuracy: from 500 steps before accuracy starts to rise (5%) until 500 steps
+after it reaches 95%. The jump can take only ~300 steps, so without the
+extra checkpoints it would get one or two points. The train log records this
+window as `formation_dense_window`.
 
 **Pathway ablation.** A Mamba block can move information between positions
 in two ways: its recurrent state (long range) and its depthwise convolution

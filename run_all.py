@@ -53,6 +53,7 @@ N_PROBE     = 2_000       # probing examples (~30 per class at vocab 64)
 N_DISTANCE  = 300         # examples per distance in the distance sweep
 PATCH_DIST  = SEQ_LEN - 16   # fixed induction distance for patching (48)
 CKPT_EVERY  = 250            # formation checkpoint cadence
+CKPT_DENSE_EVERY = 25        # ...and around the jump in accuracy (see train.py)
 DEVICE      = "cuda" if torch.cuda.is_available() else "cpu"
 
 ARCHS = {
@@ -163,6 +164,7 @@ def phase_train(seed: int, seed_tag: str) -> None:
             figures_dir=str(fdir),
             run_name=run_name,
             ckpt_every=CKPT_EVERY,
+            ckpt_dense_every=CKPT_DENSE_EVERY,
             loss_mode="dense",     # LM loss on repeated bigrams — see data.py
             n_pairs=4,
         )
