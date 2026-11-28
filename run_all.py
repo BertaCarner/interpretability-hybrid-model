@@ -128,6 +128,20 @@ def _load_model(arch: str, seed_tag: str, which: str = "final"):
     return model, cfg
 
 
+def _load_init_model(arch: str, seed_tag: str):
+    """The model after one training step (≈ initialisation), from the first
+    formation checkpoint, or None if it is not on disk."""
+    from model import HybridLM
+    from train import default_hybrid_config
+    ckpt = CKPTS / "formation" / f"{_run_name(arch, seed_tag)}_step000001.pt"
+    if not ckpt.exists():
+        return None
+    cfg = default_hybrid_config(vocab_size=VOCAB_SIZE, layer_pattern=ARCHS[arch])
+    model = HybridLM(cfg)
+    model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+    return model.eval()
+
+
 # ---------------------------------------------------------------------------
 # Phase 1: train all four architectures
 # ---------------------------------------------------------------------------
@@ -148,6 +162,9 @@ def phase_train(seed: int, seed_tag: str) -> None:
             continue
 
         cfg = default_hybrid_config(vocab_size=VOCAB_SIZE, layer_pattern=pattern)
+        # Seed BEFORE building the model: the initial weights must depend on
+        # the seed too, not only the training data (train() seeds later).
+        torch.manual_seed(seed)
         model = HybridLM(cfg)
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(f"{arch}: {n_params:,} params | pos_encoding={cfg.pos_encoding}")
@@ -289,12 +306,10 @@ def phase_distance(seed: int, seed_tag: str) -> None:
 # ---------------------------------------------------------------------------
 
 def phase_analyze(seed: int, seed_tag: str) -> None:
-    import numpy as np
     from data import InductionDataset
-    from model import SimpleMambaBlock
     from analyze import (
-        analyze_A_matrices, empirical_mean_delta, probe_state_dimensions,
-        ablate_state_dims, pathway_ablation, save_analysis,
+        analyze_A_matrices, empirical_mean_delta, probe_state,
+        state_dim_ablations, pathway_ablation, save_analysis,
     )
 
     rdir, _ = _seed_dirs(seed_tag)
@@ -316,43 +331,29 @@ def phase_analyze(seed: int, seed_tag: str) -> None:
         if _up_to_date(arch, seed_tag, rdir / f"analysis_{arch}.json"):
             continue
         model, cfg = _load_model(arch, seed_tag)
+        init_model = _load_init_model(arch, seed_tag)
 
-        print("1/4  Timescales with empirical Δ (vs initialisation)...")
+        print("1/4  Memory timescales: trained vs step 1 (≈ initialisation)...")
         deltas = empirical_mean_delta(model, ds, device=DEVICE)
-        print(f"     mean Δ per Mamba layer: { {k: round(v,4) for k,v in deltas.items()} }")
-        eigen = analyze_A_matrices(model, delta_per_layer=deltas)
+        init_deltas = (empirical_mean_delta(init_model, ds, device=DEVICE)
+                       if init_model is not None else None)
+        for li, d in deltas.items():
+            before = f"{init_deltas[li]:.4f} → " if init_deltas else ""
+            print(f"     L{li} mean Δ {before}{d:.4f}")
+        eigen = analyze_A_matrices(model, delta_per_layer=deltas, init_model=init_model,
+                                   init_delta_per_layer=init_deltas)
 
         print(f"2/4  Decoding B from h at positions {positions} "
               f"(pos {first_B - 2} = pre-bigram negative control)...")
-        probes = probe_state_dimensions(model, ds, probe_positions=positions,
-                                        n_examples=N_PROBE, device=DEVICE)
-        for pr in sorted(probes, key=lambda p: (p.layer, p.position)):
-            print(f"     L{pr.layer} pos {pr.position:3d}: decode acc {pr.accuracy:.3f} "
-                  f"(chance {pr.chance:.3f})")
+        probes = probe_state(model, ds, probe_positions=positions,
+                             n_examples=N_PROBE, device=DEVICE)
+        for pr in sorted(probes, key=lambda p: (p.layer, p.read, p.position)):
+            print(f"     L{pr.layer} {pr.read:5s} read, pos {pr.position:3d}: decode acc "
+                  f"{pr.accuracy:.3f} (chance {pr.chance:.3f})")
 
-        print("3/4  Ablation of top SSM dims (+ random-dims control)...")
-        rng = np.random.default_rng(seed)
-        ablations = []
-        for li, layer in enumerate(model.layers):
-            if not isinstance(layer, SimpleMambaBlock):
-                continue
-            pr = next((p for p in probes if p.layer == li and p.position == carried_pos), None)
-            if pr is None:
-                continue
-            scores = np.array(pr.per_dim_score)
-            top2 = np.argsort(-scores)[:2].tolist()
-            abl = ablate_state_dims(model, ds, layer=li, dims=top2, n_examples=200,
-                                    device=DEVICE)
-            ablations.append(abl)
-            print(f"     L{li} top dims {top2}: drop {abl.accuracy_drop:.3f}")
-
-            # Control: same number of RANDOM dims. If this drops accuracy just as
-            # much, the 'top dims' result is not specific.
-            rand2 = rng.choice(cfg.d_state, size=2, replace=False).tolist()
-            abl_r = ablate_state_dims(model, ds, layer=li, dims=rand2, n_examples=200,
-                                      device=DEVICE, kind="random")
-            ablations.append(abl_r)
-            print(f"     L{li} random dims {rand2}: drop {abl_r.accuracy_drop:.3f} (control)")
+        print("3/4  State-dim ablation: top 2 dims vs random pairs...")
+        ablations, importance = state_dim_ablations(model, ds, n_examples=200,
+                                                    seed=seed, device=DEVICE)
 
         print("4/4  Pathway ablation (SSM memory vs conv)...")
         pathways = pathway_ablation(model, ds, device=DEVICE)
@@ -362,7 +363,8 @@ def phase_analyze(seed: int, seed_tag: str) -> None:
 
         out = rdir / f"analysis_{arch}.json"
         save_analysis(eigen, probes, ablations, pathways, out,
-                      layer_types=[cfg.layer_type(i) for i in range(cfg.n_layers)])
+                      layer_types=[cfg.layer_type(i) for i in range(cfg.n_layers)],
+                      dim_importance=importance)
         print(f"Saved {out}\n")
 
 

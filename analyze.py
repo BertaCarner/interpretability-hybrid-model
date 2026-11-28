@@ -1,9 +1,12 @@
 """Mechanistic analysis tools for the trained HybridLM.
 
 Four modules:
-1. A-matrix timescales     — memory timescales per Mamba layer, vs initialisation
-2. Linear probing on h_t   — is B's identity decodable from the SSM state?
-3. State-dim ablation      — silence targeted state dims, measure accuracy drop
+1. Memory timescales       — how far back each Mamba layer remembers, after
+                             training vs at initialisation
+2. Decoding B from h_t     — is B's identity in the SSM state, read the way
+                             the trigger step reads it?
+3. State-dim ablation      — silence the state dims that matter most on their
+                             own, vs random dims
 4. Pathway ablation        — switch off the SSM memory and / or the conv in
                              each Mamba layer: which of the two ways a Mamba
                              block can move information between positions does
@@ -16,6 +19,7 @@ import copy
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -35,14 +39,17 @@ def eval_induction(
     n_examples: int = 200,
     device: str = "cpu",
     batch_size: int = 64,
+    offset: int = 0,             # first example used
 ) -> tuple[float, float]:
-    """(accuracy, mean logit(B) - logit(B')) at the trigger position."""
+    """(accuracy, mean logit(B) - logit(B')) at the trigger position, on
+    examples offset .. offset + n_examples of `dataset`."""
     model.eval()
-    n = min(n_examples, len(dataset))
+    stop = min(offset + n_examples, len(dataset))
+    n = max(stop - offset, 0)
     correct = 0
     ld_sum = 0.0
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
+    for start in range(offset, stop, batch_size):
+        end = min(start + batch_size, stop)
         seqs = dataset.data[start:end].to(device)
         targets = dataset.targets[start:end].to(device)
         foils = dataset.foils[start:end].to(device)
@@ -55,19 +62,21 @@ def eval_induction(
 
 
 # ---------------------------------------------------------------------------
-# 1. A-matrix timescales
+# 1. Memory timescales
 # ---------------------------------------------------------------------------
 
 @dataclass
 class EigenResult:
     layer: int                       # index in HybridLM.layers (Mamba layers only)
     eigenvalue_magnitudes: list[float]  # |λ| sorted descending; diagonal SSM → real
-    decay_timescales: list[float]    # τ = -1/log|λ| in steps (trained A)
-    init_timescales: list[float]     # same, for A at initialisation (1..N) and
-                                     # the SAME Δ → isolates what training did to A
-    mean_delta: float                # Δ used for both
+    decay_timescales: list[float]    # τ = -1/log|λ| in steps, trained A and Δ,
+                                     # longest memory first
+    init_timescales: list[float]     # same for the model at initialisation:
+                                     # its own A and its own Δ
+    mean_delta: float                # mean Δ on real data, trained model
     A_mean: list[float]              # mean A over d_inner per state dim
     A_std: list[float]
+    init_mean_delta: Optional[float] = None   # mean Δ at initialisation
 
 
 @torch.no_grad()
@@ -106,16 +115,22 @@ def analyze_A_matrices(
     model: HybridLM,
     delta_ref: float = 0.1,
     delta_per_layer: dict[int, float] | None = None,
+    init_model: HybridLM | None = None,
+    init_delta_per_layer: dict[int, float] | None = None,
 ) -> list[EigenResult]:
     """
     For every SimpleMambaBlock, the memory timescale of each state dim. The
     SSM is diagonal, so the eigenvalues of Ā = exp(Δ·A) are just its diagonal
-    entries. If delta_per_layer (from empirical_mean_delta) is given, it
-    overrides delta_ref — strongly recommended.
+    entries, and τ_n = 1 / (Δ·|A_n|). If delta_per_layer (from
+    empirical_mean_delta) is given, it overrides delta_ref — strongly
+    recommended.
 
-    The timescales of the initial A (1..N per channel) under the same Δ are
-    returned alongside: A starts with τ_n ∝ 1/n, so only a departure from
-    that curve is something the model learned.
+    The timescale depends on both A and Δ, and training can change either.
+    To show what training changed, the same is computed for the model at
+    initialisation (init_model, e.g. the step-1 checkpoint) with ITS mean Δ
+    (init_delta_per_layer). Without init_model, A at initialisation (1..N per
+    channel) is used with init_delta_per_layer, or with the trained Δ if that
+    is missing too.
 
     Returns one EigenResult per Mamba layer (skips Attention layers).
     """
@@ -127,14 +142,21 @@ def analyze_A_matrices(
         A = -torch.exp(layer.A_log.detach().float().cpu())   # (D_inner, N), negative
         A_mean = A.mean(dim=0)                          # (N,) — average over channels
         A_std  = A.std(dim=0)                           # (N,)
-        A_init = -torch.arange(1, A.shape[1] + 1, dtype=torch.float32)   # (N,)
+        if init_model is not None:
+            A_init = -torch.exp(init_model.layers[layer_idx].A_log.detach().float().cpu())
+            A_init = A_init.mean(dim=0)                 # (N,)
+        else:
+            A_init = -torch.arange(1, A.shape[1] + 1, dtype=torch.float32)   # (N,)
 
         dref = (delta_per_layer.get(layer_idx, delta_ref)
                 if delta_per_layer else delta_ref)
+        dinit = (init_delta_per_layer.get(layer_idx, dref)
+                 if init_delta_per_layer else dref)
 
         A_bar_diag = torch.exp(dref * A_mean).numpy()   # (N,)
         order = np.argsort(-np.abs(A_bar_diag))
-        A_bar_init = torch.exp(dref * A_init).numpy()   # (N,), already descending
+        A_bar_init = torch.exp(dinit * A_init).numpy()  # (N,)
+        A_bar_init = A_bar_init[np.argsort(-np.abs(A_bar_init))]
 
         results.append(EigenResult(
             layer=layer_idx,
@@ -144,29 +166,46 @@ def analyze_A_matrices(
             mean_delta=float(dref),
             A_mean=A_mean.tolist(),
             A_std=A_std.tolist(),
+            init_mean_delta=float(dinit),
         ))
 
     return results
 
 
 # ---------------------------------------------------------------------------
-# 2. Linear probing on h_t
+# 2. Decoding B from h_t
 # ---------------------------------------------------------------------------
+
+PROBE_READS = ("keyed", "full")
+
 
 @dataclass
 class ProbeResult:
-    """Multiclass decoding of the *content* carried by the SSM state:
-    decode the IDENTITY of B (the token to be recalled) — a balanced 64-way
+    """Multiclass decoding of the IDENTITY of B (the token to be recalled)
+    from the SSM state of one Mamba layer at one position — a balanced 64-way
     problem where chance is 1/64 and every example is usable."""
     layer: int              # index in HybridLM.layers (Mamba layers only)
     position: int           # sequence position where h is read
+    read: str               # 'keyed' or 'full' — see probe_state
     accuracy: float         # cross-validated multiclass decode accuracy
     chance: float           # 1 / vocab_size
-    per_dim_score: list[float]  # ANOVA F-score per state dim (for ranking/ablation)
     n_examples: int
 
 
-def probe_state_dimensions(
+def _cv_decode(X: np.ndarray, y: np.ndarray, n_splits: int, n_pca: int | None) -> float:
+    """Cross-validated accuracy of a multinomial logistic regression."""
+    n_folds = n_splits if np.bincount(y).min() >= n_splits else 2
+    cv = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
+    steps = [StandardScaler()]
+    if n_pca is not None:
+        n_comp = min(n_pca, X.shape[1], int(len(X) * (n_folds - 1) / n_folds) - 1)
+        steps.append(PCA(n_components=n_comp, random_state=0))
+    steps.append(LogisticRegression(max_iter=2000, C=1.0))
+    preds = cross_val_predict(make_pipeline(*steps), X, y, cv=cv)
+    return float((preds == y).mean())
+
+
+def probe_state(
     model: HybridLM,
     dataset,
     probe_positions: list[int],
@@ -174,84 +213,86 @@ def probe_state_dimensions(
     device: str = "cpu",
     n_splits: int = 5,
     batch_size: int = 64,
-    decode: str = "target",   # 'target' → decode B; 'trigger' → decode A
+    reads: tuple[str, ...] = PROBE_READS,
     n_pca: int = 64,
 ) -> list[ProbeResult]:
     """
     For each Mamba layer and each position, fit a cross-validated multinomial
-    logistic regression on the FULL state h_t ∈ R^{D_inner·N} to decode the
-    identity of B (dataset.targets). The state is standardised and reduced to
-    `n_pca` principal components inside each fold (it has far more dimensions
-    than there are examples).
+    logistic regression that decodes the identity of B (dataset.targets) from
+    the SSM state h at that position, read in one of two ways.
 
-    Two built-in controls make the accuracy interpretable:
-      - positions *before* the [A,B] bigram must decode at chance;
-      - a model known (from patching) to carry B in its state — the pure-SSM
-        model — must decode well. Only then does chance-level decoding in
-        another model mean 'B is not in the state'.
+    The state is a key–value memory. At each step the block adds the current
+    input to h along a write key (B_t), and reads h back along a read key
+    (C_t). Both keys are computed from the last few tokens (through the
+    conv), so B can be written under a key that reflects A, and every other
+    token is written into the same state too. A read along the matching key
+    pulls B back out; a read along any other key mostly returns the other
+    tokens.
+
+      'keyed' — h_p · C'_{L-1}: the state at position p read with the read
+                key of the trigger step (the second A), i.e. what the trigger
+                would retrieve from that state. D_inner features. The key C'
+                is taken from a copy of the sequence in which B is replaced
+                by the foil B': in a layer above an attention layer, the
+                trigger's own key already contains B (attention copied it
+                there), and B would leak into the probe through the key.
+      'full'  — the whole state h_p, no key: standardised and reduced to
+                `n_pca` principal components inside each fold. This can only
+                find B where B dominates the state, e.g. right after it was
+                written, and misses it once other writes pile on top.
+
+    A 'full' probe at chance does NOT mean B is absent from the state; the
+    'keyed' probe is the one that tests that. Positions before the [A, B]
+    bigram must decode at chance under both reads (negative control).
 
     Use enough examples for ~30 per class (n_examples ≈ 2000 at vocab 64).
-
-    dataset must be an InductionDataset (uses .data / .targets).
+    dataset must be a fixed-distance InductionDataset (uses .data, .targets,
+    .foils, .first_positions).
     """
-    from sklearn.feature_selection import f_classif
+    from patch import make_corrupted
 
     model = model.to(device)
     model.eval()
     n = min(n_examples, len(dataset))
     vocab_size = dataset.vocab_size
+    first_A_pos = int(dataset.first_positions[0])
 
     mamba_layer_indices = [
         i for i, layer in enumerate(model.layers)
         if isinstance(layer, SimpleMambaBlock)
     ]
+    y = dataset.targets[:n].numpy()
 
-    labels_all = (dataset.targets[:n] if decode == "target"
-                  else dataset.data[:n, -1]).numpy()
-
-    # Collect features in batches: full h at every (layer, pos) requested
-    feats: dict[tuple[int, int], list[np.ndarray]] = {
-        (li, p): [] for li in mamba_layer_indices for p in probe_positions
+    feats: dict[tuple[int, int, str], list[np.ndarray]] = {
+        (li, p, r): [] for li in mamba_layer_indices for p in probe_positions for r in reads
     }
     with torch.no_grad():
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            seqs = dataset.data[start:end].to(device)
-            _, caches = model.run_with_cache(seqs)
+            seqs = dataset.data[start:end]
+            _, caches = model.run_with_cache(seqs.to(device))
+            if "keyed" in reads:
+                # Same sequences with B → B': source of a read key free of B
+                twins = make_corrupted(seqs, first_A_pos, dataset.foils[start:end], "B")
+                _, twin_caches = model.run_with_cache(twins.to(device))
             for li in mamba_layer_indices:
-                h = caches[li]["h"]                     # (B, L, Di, N)
+                h = caches[li]["h"].float()             # (B, L, Di, N)
+                if "keyed" in reads:
+                    C_trigger = twin_caches[li]["C_t"][:, -1].float()   # (B, N)
                 for p in probe_positions:
-                    feats[(li, p)].append(h[:, p].float().cpu().numpy())  # (B, Di, N)
+                    if "keyed" in reads:
+                        y_p = torch.einsum("bdn,bn->bd", h[:, p], C_trigger)   # (B, Di)
+                        feats[(li, p, "keyed")].append(y_p.cpu().numpy())
+                    if "full" in reads:
+                        feats[(li, p, "full")].append(h[:, p].flatten(1).cpu().numpy())
 
     results = []
-    for (li, p), chunks in feats.items():
-        H = np.concatenate(chunks, axis=0)              # (n, Di, N)
-        X = H.reshape(len(H), -1)                       # (n, Di·N)
-        y = labels_all
-
-        n_folds = n_splits if np.bincount(y).min() >= n_splits else 2
-        cv = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
-        n_comp = min(n_pca, X.shape[1], int(len(X) * (n_folds - 1) / n_folds) - 1)
-        probe = make_pipeline(
-            StandardScaler(),
-            PCA(n_components=n_comp, random_state=0),
-            LogisticRegression(max_iter=1000, C=1.0),
-        )
-        preds = cross_val_predict(probe, X, y, cv=cv)
-        acc = float((preds == y).mean())
-
-        # Per-state-dim score on the channel-averaged state (ranks dims for
-        # the state-dim ablation)
-        f_scores, _ = f_classif(StandardScaler().fit_transform(H.mean(axis=1)), y)
-        f_scores = np.nan_to_num(f_scores, nan=0.0)
-
+    for (li, p, read), chunks in feats.items():
+        X = np.concatenate(chunks, axis=0)
+        acc = _cv_decode(X, y, n_splits, n_pca if read == "full" else None)
         results.append(ProbeResult(
-            layer=li,
-            position=p,
-            accuracy=acc,
-            chance=1.0 / vocab_size,
-            per_dim_score=f_scores.tolist(),
-            n_examples=int(n),
+            layer=li, position=p, read=read, accuracy=acc,
+            chance=1.0 / vocab_size, n_examples=int(n),
         ))
     return results
 
@@ -267,7 +308,57 @@ class AblationResult:
     baseline_accuracy: float
     val_accuracy: float
     accuracy_drop: float
-    kind: str = "top"       # 'top' (best-scoring dims) or 'random' (control)
+    kind: str = "top"       # 'top' (most important dims) or 'random' (control)
+    baseline_logit_diff: Optional[float] = None
+    logit_diff: Optional[float] = None
+
+
+def _silence_dims(model: HybridLM, layer: int, dims: list[int]) -> HybridLM:
+    """
+    Copy of `model` with SSM state dims `dims` of Mamba layer `layer` silenced:
+      1. A_log[:, dims] = +50 → A = -exp(50) → Ā = exp(Δ·A) ≈ 0
+         (no persistent memory in those dims)
+      2. the C_t read weights for those dims in x_proj are zeroed
+         (so those dims never contribute to the SSM output y_t = C_t · h_t)
+    """
+    assert isinstance(model.layers[layer], SimpleMambaBlock), (
+        f"Layer {layer} is not a SimpleMambaBlock; cannot ablate SSM dims"
+    )
+    ablated = copy.deepcopy(model)
+    tgt = ablated.layers[layer]
+    with torch.no_grad():
+        tgt.A_log[:, dims] = 50.0
+        # x_proj output layout: [dt_rank | d_state (B_t) | d_state (C_t)]
+        c_start = tgt.dt_rank + tgt.d_state
+        tgt.x_proj.weight[c_start + torch.tensor(dims), :] = 0.0
+    return ablated
+
+
+def rank_state_dims(
+    model: HybridLM,
+    dataset,
+    layer: int,
+    n_examples: int = 200,
+    device: str = "cpu",
+    offset: int = 0,
+) -> list[float]:
+    """
+    Importance of each SSM state dim of Mamba layer `layer`: the drop in
+    logit difference when that dim alone is silenced. Logit difference, not
+    accuracy, because accuracy stays at 100% until the margin is gone.
+
+    Use examples (`offset`) that ablate_state_dims will not evaluate, so that
+    picking the top dims and measuring their effect use different data.
+    """
+    model = model.to(device)
+    model.eval()
+    _, base_ld = eval_induction(model, dataset, n_examples, device, offset=offset)
+    drops = []
+    for d in range(model.config.d_state):
+        _, ld = eval_induction(_silence_dims(model, layer, [d]), dataset,
+                               n_examples, device, offset=offset)
+        drops.append(base_ld - ld)
+    return drops
 
 
 def ablate_state_dims(
@@ -280,42 +371,15 @@ def ablate_state_dims(
     kind: str = "top",
 ) -> AblationResult:
     """
-    Measure induction accuracy when SSM state dimensions `dims` in Mamba
-    layer `layer` are silenced.
-
-    Silencing is implemented by:
-      1. Setting A_log[:, dims] = +50 → A = -exp(50) → Ā = exp(Δ·A) ≈ 0
-         (no persistent memory in those dims)
-      2. Zeroing the C_t read weights for those dims in x_proj
-         (so those dims never contribute to the SSM output y_t = C_t · h_t)
-
-    A deep copy of the model is made so the original is not modified.
+    Measure induction accuracy and logit difference when SSM state dims
+    `dims` in Mamba layer `layer` are silenced (see _silence_dims). The
+    original model is not modified.
     """
     model = model.to(device)
     model.eval()
-
-    target_layer = model.layers[layer]
-    assert isinstance(target_layer, SimpleMambaBlock), (
-        f"Layer {layer} is not a SimpleMambaBlock; cannot ablate SSM dims"
-    )
-
-    baseline_acc, _ = eval_induction(model, dataset, n_examples, device)
-
-    # Deep-copy and silence dims
-    ablated = copy.deepcopy(model)
-    tgt = ablated.layers[layer]          # SimpleMambaBlock
-
-    with torch.no_grad():
-        # Kill persistent memory in ablated dims: Ā[:, dims] = exp(-Δ·e^50) ≈ 0
-        tgt.A_log[:, dims] = 50.0
-
-        # Zero the C_t readout weights for ablated dims
-        # x_proj output layout: [dt_rank | d_state (B_t) | d_state (C_t)]
-        c_start = tgt.dt_rank + tgt.d_state   # start of C_t rows in x_proj.weight
-        tgt.x_proj.weight[c_start + torch.tensor(dims), :] = 0.0
-
-    ablated_acc, _ = eval_induction(ablated, dataset, n_examples, device)
-
+    baseline_acc, baseline_ld = eval_induction(model, dataset, n_examples, device)
+    ablated_acc, ablated_ld = eval_induction(_silence_dims(model, layer, dims),
+                                             dataset, n_examples, device)
     return AblationResult(
         layer=layer,
         ablated_dims=dims,
@@ -323,7 +387,50 @@ def ablate_state_dims(
         val_accuracy=ablated_acc,
         accuracy_drop=baseline_acc - ablated_acc,
         kind=kind,
+        baseline_logit_diff=baseline_ld,
+        logit_diff=ablated_ld,
     )
+
+
+def state_dim_ablations(
+    model: HybridLM,
+    dataset,
+    n_examples: int = 200,
+    n_random: int = 5,
+    seed: int = 0,
+    device: str = "cpu",
+    verbose: bool = True,
+) -> tuple[list[AblationResult], dict[int, list[float]]]:
+    """
+    For every Mamba layer: rank the state dims by their effect when silenced
+    alone (on examples n_examples .. 2·n_examples), then silence the top two
+    together and, as a control, `n_random` random pairs (on the first
+    n_examples). If random pairs hurt as much as the top pair, the top dims
+    are not special.
+    """
+    rng = np.random.default_rng(seed)
+    d_state = model.config.d_state
+    ablations: list[AblationResult] = []
+    importance: dict[int, list[float]] = {}
+    for li, layer in enumerate(model.layers):
+        if not isinstance(layer, SimpleMambaBlock):
+            continue
+        drops = rank_state_dims(model, dataset, li, n_examples, device, offset=n_examples)
+        importance[li] = drops
+        top2 = np.argsort(-np.array(drops))[:2].tolist()
+        abl = ablate_state_dims(model, dataset, li, top2, n_examples, device, kind="top")
+        ablations.append(abl)
+        rand = []
+        for _ in range(n_random):
+            dims = sorted(rng.choice(d_state, size=2, replace=False).tolist())
+            rand.append(ablate_state_dims(model, dataset, li, dims, n_examples, device,
+                                          kind="random"))
+        ablations += rand
+        if verbose:
+            print(f"     L{li} top dims {top2}: acc {abl.baseline_accuracy:.3f} → "
+                  f"{abl.val_accuracy:.3f} | {n_random} random pairs: mean acc "
+                  f"{np.mean([r.val_accuracy for r in rand]):.3f}")
+    return ablations, importance
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +505,7 @@ def save_analysis(
     pathways: list[PathwayResult],
     path: str | Path,
     layer_types: list[str] | None = None,
+    dim_importance: dict[int, list[float]] | None = None,
 ) -> None:
     import dataclasses
     out = {
@@ -406,6 +514,8 @@ def save_analysis(
         "probe":    [dataclasses.asdict(r) for r in probes],
         "ablation": [dataclasses.asdict(r) for r in ablations],
         "pathway":  [dataclasses.asdict(r) for r in pathways],
+        # layer → logit-diff drop when each state dim alone is silenced
+        "dim_importance": {str(k): v for k, v in (dim_importance or {}).items()},
     }
     Path(path).write_text(json.dumps(out, indent=2))
 
@@ -421,6 +531,9 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", required=True)
+    parser.add_argument("--init_ckpt", default=None,
+                        help="checkpoint at initialisation (e.g. the step-1 formation "
+                             "checkpoint), for the timescale comparison")
     parser.add_argument("--layer_pattern", default="MAMA")
     parser.add_argument("--vocab_size", type=int, default=64)
     parser.add_argument("--seq_len",   type=int, default=64)
@@ -430,9 +543,14 @@ if __name__ == "__main__":
 
     cfg = default_hybrid_config(vocab_size=args.vocab_size,
                                 layer_pattern=args.layer_pattern)
-    model = HybridLM(cfg)
-    model.load_state_dict(torch.load(args.ckpt, map_location="cpu"))
-    model.eval()
+
+    def _load(path):
+        m = HybridLM(cfg)
+        m.load_state_dict(torch.load(path, map_location="cpu"))
+        return m.eval()
+
+    model = _load(args.ckpt)
+    init_model = _load(args.init_ckpt) if args.init_ckpt else None
 
     # Fixed-distance dataset → known critical positions for probing
     d_probe = args.seq_len - 16
@@ -443,30 +561,21 @@ if __name__ == "__main__":
 
     print("Timescales (empirical Δ)...")
     deltas = empirical_mean_delta(model, probe_ds)
-    eigen = analyze_A_matrices(model, delta_per_layer=deltas)
+    init_deltas = empirical_mean_delta(init_model, probe_ds) if init_model else None
+    eigen = analyze_A_matrices(model, delta_per_layer=deltas, init_model=init_model,
+                               init_delta_per_layer=init_deltas)
 
     positions = [first_B - 2, first_B, (first_B + args.seq_len - 1) // 2,
                  args.seq_len - 2]
     print(f"Decoding B identity from h at positions {positions} "
           f"(pos {first_B - 2} is a pre-bigram negative control)...")
-    probes = probe_state_dimensions(model, probe_ds,
-                                    probe_positions=positions,
-                                    n_examples=args.n_examples)
+    probes = probe_state(model, probe_ds, probe_positions=positions,
+                         n_examples=args.n_examples)
+    for pr in sorted(probes, key=lambda p: (p.layer, p.read, p.position)):
+        print(f"  L{pr.layer} {pr.read:5s} pos {pr.position:3d}: {pr.accuracy:.3f}")
 
-    mamba_indices = [i for i, l in enumerate(model.layers)
-                     if isinstance(l, SimpleMambaBlock)]
-    ablations = []
-    for li in mamba_indices:
-        pr = [p for p in probes if p.layer == li and p.position == args.seq_len - 2]
-        if not pr:
-            continue
-        scores = np.array(pr[0].per_dim_score)
-        top2 = np.argsort(-scores)[:2].tolist()
-        print(f"Ablating dims {top2} in Mamba layer L{li}...")
-        abl = ablate_state_dims(model, probe_ds, layer=li, dims=top2,
-                                n_examples=200)
-        ablations.append(abl)
-        print(f"  drop: {abl.accuracy_drop:.3f}")
+    print("State-dim ablation (top 2 dims vs random pairs)...")
+    ablations, importance = state_dim_ablations(model, probe_ds)
 
     print("Pathway ablation (SSM memory vs conv)...")
     pathways = pathway_ablation(model, probe_ds)
@@ -474,5 +583,6 @@ if __name__ == "__main__":
         print(f"  L{r.layers} {r.condition:18s} acc {r.accuracy:.3f}")
 
     save_analysis(eigen, probes, ablations, pathways, args.out,
-                  layer_types=[cfg.layer_type(i) for i in range(cfg.n_layers)])
+                  layer_types=[cfg.layer_type(i) for i in range(cfg.n_layers)],
+                  dim_importance=importance)
     print(f"Saved to {args.out}")

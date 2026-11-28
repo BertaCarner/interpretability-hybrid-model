@@ -15,7 +15,7 @@ which layer type does each one:
 | Q1 | **Localisation**: where does each half of the circuit live? | `patch` | `figure_patching_heatmap_*.png`, `figure_arch_comparison.png` |
 | Q2 | **Formation**: when does each half form during training? | `formation` | `figure_formation_*.png` |
 | Q3 | **Memory limits**: at what A₁…A₂ distance does recall fail, and is the SSM state what bridges the distance? | `distance` | `figure_distance.png` |
-| | **Pathways**: does a Mamba layer contribute through its recurrent state or its convolution? | `analyze` | `figure_pathway_ablation.png`, `figure_probe_decoding.png`, `figure_ablation.png`, `figure_timescales_*.png` |
+| | **Pathways**: does a Mamba layer contribute through its recurrent state or its convolution? | `analyze` | `figure_pathway_ablation.png`, `figure_probe_decoding.png`, `figure_ablation.png`, `figure_timescales.png` |
 
 Four architectures, trained identically (d_model=128, 4 layers, same data):
 `MAMA` (hybrid, Mamba-first), `AMAM` (order control), `MMMM` (pure SSM),
@@ -49,7 +49,8 @@ figures/figure_seeds_training.png   accuracy vs step, every seed overlaid
 ```
 
 Every analysis loads the **final** checkpoint, so all architectures are
-analysed after the same number of training steps.
+analysed after the same number of training steps. The seed sets both the
+initial weights and the training data.
 
 Work already on disk is skipped, so running the same command again continues
 an interrupted run. `--force` redoes everything.
@@ -64,11 +65,16 @@ settings choose *Accelerator → GPU* and turn *Internet* on, then:
 %cd interpretability-hybrid-model
 !python run_all.py --phase all --seeds 42
 !zip -qr /kaggle/working/outputs.zip results figures -x "results/checkpoints/formation/*"
+!zip -q /kaggle/working/outputs.zip results/checkpoints/formation/*_step000001.pt
 ```
 
-The zip keeps the final and best checkpoints (2 MB each) so analyses can be
-re-run without a GPU, and leaves out the formation checkpoints (several
-hundred MB).
+The zip keeps the final and best checkpoints (2 MB each) and the step-1
+checkpoints (used as "initialisation" by the timescale analysis), so analyses
+can be re-run without a GPU. It leaves out the other formation checkpoints
+(several hundred MB).
+
+One seed takes about 3 hours on a Kaggle GPU, so three seeds need two
+sessions: `--seeds 42 43` in one, `--seeds 44` in the other.
 
 Check the first lines of the output before leaving it running:
 
@@ -106,15 +112,24 @@ different half of the circuit:
 Patchable components: `resid` (block output, any layer), `h` (SSM state,
 Mamba layers), `K`, `V`, `attn_out` (attention layers).
 
+`figure_arch_comparison.png` shows, for each component, its best recovery
+over positions. Mamba layers also get an `output*` row: patching `h` cannot
+show what the convolution moved, and the block output can. That row skips
+the corrupted token itself and A₂, where patching the residual stream
+restores everything by construction.
+
 **Formation (Q2).** The plots show the patching effect in logits, not the
 recovery fraction. Before the model has learned anything there is almost no
 logit difference to recover, so a fraction would divide by nearly zero.
+Patching is done at four positions: A₁, B, the token after B and A₂. A model
+can do the lookup one token after B (AMAM does), so B alone is not enough.
 
 Checkpoints are saved every 250 steps, and every 25 steps around the jump in
 accuracy: from 500 steps before accuracy starts to rise (5%) until 500 steps
 after it reaches 95%. The jump can take only ~300 steps, so without the
 extra checkpoints it would get one or two points. The train log records this
-window as `formation_dense_window`.
+window as `formation_dense_window`, and the right-hand column of each
+formation figure zooms in on it.
 
 **Pathway ablation.** A Mamba block can move information between positions
 in two ways: its recurrent state (long range) and its depthwise convolution
@@ -122,9 +137,36 @@ in two ways: its recurrent state (long range) and its depthwise convolution
 without the state but not without the convolution, that layer is only doing
 short-range work such as "which token came just before me".
 
+**Is B in the SSM state? (`figure_probe_decoding.png`)** A linear probe tries
+to read the identity of `B` out of a Mamba layer's state. The state works
+like a key–value memory: each token is added to it along a *write key*, and
+read back along a *read key*, both computed from the last few tokens. `B` is
+stored together with every other token in the sequence, and a read with the
+matching key pulls it back out. So the probe is run two ways:
+
+- *with the trigger's key*: the state read the way the final `A` reads it,
+  i.e. what the model could retrieve from it. This is the test of whether
+  `B` is stored;
+- *whole state, no key*: only finds `B` while it dominates the state, right
+  after it is written. Chance-level accuracy here does **not** mean `B` is
+  gone.
+
+The position before the bigram is a control and must be at chance.
+
+**State-dim ablation.** Each state dim is silenced on its own to rank them
+by importance, then the top two are silenced together and compared with
+five random pairs. The ranking uses different examples from the test.
+
+**Timescales.** A state dim forgets with a timescale of τ = 1 / (Δ·|A|)
+tokens, where Δ is the input-dependent step size (measured on real data)
+and A is learned. The figure compares the trained model with the step-1
+checkpoint, which is effectively the initialisation. Training can change
+the timescale through Δ, through A, or both.
+
 **Distance (Q3).** Three panels: recall accuracy vs distance; the same with
-the SSM state switched off; and how strongly the state that reaches the
-final position depends on `B`.
+the SSM state switched off; and how much the state that reaches the final
+position changes when `B` is swapped for another token, relative to how
+much it varies between unrelated sequences.
 
 ## Files
 
@@ -150,6 +192,5 @@ final position depends on `B`.
   with RoPE and around step 4,300 with learned absolute positions
   (`pos_encoding="learned"` in `default_hybrid_config`). Compare formation
   speed across architectures with that in mind, and over several seeds.
-- The PNGs currently in `results/` come from an earlier version of the
-  pipeline (B-corruption only, learned positions for `AAAA` only) and do not
-  match this code. Regenerated figures go to `figures/<seed>/`.
+- Probes are linear and trained on 2,000 examples (about 30 per class), so a
+  low accuracy is a lower bound on what the state holds.

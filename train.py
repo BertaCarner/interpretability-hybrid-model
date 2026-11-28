@@ -430,6 +430,7 @@ if __name__ == "__main__":
 
     cfg = default_hybrid_config(vocab_size=args.vocab_size,
                                 layer_pattern=args.layer_pattern)
+    torch.manual_seed(args.seed)     # initial weights depend on the seed too
     model = HybridLM(cfg)
 
     results = train(

@@ -2,8 +2,8 @@
 
 For every formation checkpoint saved during training we compute:
   1. Behaviour: validation accuracy and logit-diff on a fixed-distance set.
-  2. Mechanism : patching at the three critical positions
-     (first_A_pos, first_B_pos, second_A_pos) for every layer/component,
+  2. Mechanism : patching at the four critical positions
+     (A₁, B, the token after B, A₂) for every layer/component,
      under BOTH corruptions (see patch.py):
        'B' → the path that carries the answer
        'A' → the path that does the matching
@@ -101,7 +101,7 @@ def run_formation_analysis(
 ) -> dict:
     """
     Sweep formation checkpoints; at each, measure behaviour + patching at
-    the critical positions under both corruptions. Cheap by design: only 3
+    the critical positions under both corruptions. Cheap by design: only 4
     positions are patched.
     """
     ckpt_dir = Path(ckpt_dir)
@@ -122,8 +122,10 @@ def run_formation_analysis(
     eval_ds = InductionDataset(n_eval, seq_len=seq_len, vocab_size=vocab_size,
                                seed=99, min_dist=d, max_dist=d)
     first_A = int(eval_ds.first_positions[0])
+    # after_B: a model can do the lookup one token later than B (AMAM keys
+    # its induction head on the token after B, where its conv sees A and B).
     key_positions = {"first_A": first_A, "first_B": first_A + 1,
-                     "second_A": seq_len - 1}
+                     "after_B": first_A + 2, "second_A": seq_len - 1}
 
     records = []
     for step, path in ckpts:
