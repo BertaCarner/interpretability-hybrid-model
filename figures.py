@@ -6,9 +6,9 @@ Per seed (figures/<seed_tag>/):
     figure_formation_<arch>.png         Q2  behaviour and patching effect over training
     figure_distance.png                 Q3  recall vs distance, with / without SSM memory
     figure_pathway_ablation.png             SSM memory vs conv, per Mamba layer
-    figure_probe_decoding.png               is B decodable from the SSM state?
+    figure_probe_decoding.png               is B in the SSM state, read with / without the key?
     figure_ablation.png                     state-dim ablation vs random-dims control
-    figure_timescales_<arch>.png            SSM memory timescales vs initialisation
+    figure_timescales.png                   how far back each Mamba layer remembers
     figure_phase_transition_<run>.png       written by train.py
 
 Across seeds (figures/):
@@ -108,7 +108,9 @@ CORRUPTION_TITLE = {
     "B": "Corrupt B → which path carries the answer?",
     "A": "Corrupt A₁ → which path does the matching?",
 }
-POS_LABEL = {"first_A": "A₁", "first_B": "B", "second_A": "A₂"}
+POS_LABEL = {"first_A": "A₁", "first_B": "B", "after_B": "B+1", "second_A": "A₂"}
+# Key position of the token each corruption replaces
+CORRUPTED_POS = {"B": "first_B", "A": "first_A"}
 
 
 def _arch_label(arch: str) -> str:
@@ -124,12 +126,15 @@ def _layer_tag(li: int, ltype: str) -> str:
     return f"L{li} {'Mamba' if ltype == 'mamba' else 'attn'}"
 
 
-def _mechanism_rows(layer_types: list[str], with_resid: bool) -> list[tuple[int, str]]:
-    """(layer, component) rows from the bottom of the network up."""
+def _mechanism_rows(layer_types: list[str], with_resid: bool,
+                    mamba_resid: bool = False) -> list[tuple[int, str]]:
+    """(layer, component) rows from the bottom of the network up.
+    mamba_resid adds 'resid' for Mamba layers only: 'h' cannot show what the
+    conv moves, and the block output can."""
     rows = []
     for li, lt in enumerate(layer_types):
         comps = ["h"] if lt == "mamba" else ["K", "V", "attn_out"]
-        if with_resid:
+        if with_resid or (mamba_resid and lt == "mamba"):
             comps.append("resid")
         rows += [(li, c) for c in comps]
     return rows
@@ -240,18 +245,23 @@ def plot_arch_comparison(
 ) -> plt.Figure:
     """
     For each architecture, the best recovery over positions for every
-    mechanism component (h for Mamba layers; K, V, attn_out for attention
-    layers), under each corruption. Each cell also names the position where
-    that best recovery occurs. The residual stream is left out: patching it
-    late in the network recovers everything by construction.
+    mechanism component (h and the block output for Mamba layers; K, V,
+    attn_out for attention layers), under each corruption. Each cell also
+    names the position where that best recovery occurs.
+
+    The block output of a Mamba layer is the only place that shows what its
+    conv moved. It is taken over every position except the corrupted token
+    itself and A₂, where patching the residual stream restores everything by
+    construction. Attention layers have no such row: K, V and attn_out
+    already show what they move.
     """
     archs = _sorted_archs(arch_pgs.keys())
     n_rows_max = max(
-        len(_mechanism_rows(next(iter(arch_pgs[a].values())).layer_types, False))
+        len(_mechanism_rows(next(iter(arch_pgs[a].values())).layer_types, False, True))
         for a in archs
     )
     fig, axes = plt.subplots(
-        1, len(archs), figsize=(3.3 * len(archs), 0.42 * n_rows_max + 2.0),
+        1, len(archs), figsize=(3.7 * len(archs), 0.42 * n_rows_max + 2.3),
         squeeze=False, constrained_layout=True,
     )
     axes = axes[0]
@@ -261,14 +271,18 @@ def plot_arch_comparison(
         pgs = arch_pgs[arch]
         corruptions = list(pgs.keys())
         any_pg = pgs[corruptions[0]]
-        rows = _mechanism_rows(any_pg.layer_types, with_resid=False)
+        rows = _mechanism_rows(any_pg.layer_types, with_resid=False, mamba_resid=True)
+        L = any_pg.seq_len
 
         M = np.full((len(rows), len(corruptions)), np.nan)
         where = [[None] * len(corruptions) for _ in rows]
         for j, corr in enumerate(corruptions):
             pg = pgs[corr]
+            corrupted = first_A_pos + 1 if corr == "B" else first_A_pos
             for i, (li, c) in enumerate(rows):
-                vals = np.asarray(pg.grids[c], dtype=float)[li]
+                vals = np.asarray(pg.grids[c], dtype=float)[li].copy()
+                if c == "resid":
+                    vals[[corrupted, L - 1]] = np.nan
                 if pg.reliable and np.isfinite(vals).any():
                     k = int(np.nanargmax(vals))
                     M[i, j], where[i][j] = vals[k], k
@@ -293,12 +307,13 @@ def plot_arch_comparison(
 
         ax.set_xticks(range(len(corruptions)))
         ax.set_xticklabels(
-            ["answer path\n(corrupt B)" if c == "B" else "matching path\n(corrupt A₁)"
+            ["answer\n(corrupt B)" if c == "B" else "matching\n(corrupt A₁)"
              for c in corruptions]
         )
         ax.set_yticks(range(len(rows)))
         ax.set_yticklabels(
-            [f"{_layer_tag(li, any_pg.layer_types[li])} · {c}" for li, c in rows]
+            [f"{_layer_tag(li, any_pg.layer_types[li])} · "
+             f"{'output*' if c == 'resid' else c}" for li, c in rows]
         )
         ax.tick_params(length=0)
         ax.set_title(_arch_label(arch))
@@ -309,6 +324,11 @@ def plot_arch_comparison(
     fig.suptitle("Where does each half of the induction circuit live?  "
                  "(value @ position of the best patch)",
                  fontweight="bold", x=0.01, ha="left")
+    fig.text(0.01, -0.01,
+             "* Mamba block output (residual stream after the block), best over positions "
+             "other than the corrupted token and A₂. It shows what the conv moved, "
+             "which h cannot.",
+             fontsize=8.5, color=INK_2, ha="left", va="top")
     _save(fig, save_path)
     return fig
 
@@ -317,6 +337,39 @@ def plot_arch_comparison(
 # Q2: circuit formation timeline
 # ---------------------------------------------------------------------------
 
+def _dense_window(steps: list[int]) -> Optional[tuple[int, int]]:
+    """(first, last) step of the run of closely spaced checkpoints around the
+    jump in accuracy (see train.FormationCheckpointer), or None."""
+    grid = [s for s in steps if s > 1]    # step 1 is an extra checkpoint, off the grid
+    if len(grid) < 3:
+        return None
+    gaps = np.diff(grid)
+    close = np.nonzero(gaps < gaps.max() / 2)[0]
+    if len(close) == 0:
+        return None
+    return grid[close[0]], grid[close[-1] + 1]
+
+
+def _formation_traces(last_effect: dict, corr: str, ltypes: list[str],
+                      top_k: int) -> list[tuple[str, str, str]]:
+    """(component, layer, position name) of the top_k mechanism traces,
+    ranked by |effect| at the last checkpoint. The residual stream is used
+    only for Mamba layers (it is the only place that shows what the conv
+    moved), and never at the corrupted token or A₂, where patching it
+    restores everything by construction."""
+    skip = {CORRUPTED_POS.get(corr), "second_A"}
+    traces = []
+    for comp, layers in last_effect.items():
+        for li, poss in layers.items():
+            if comp == "resid" and ltypes[int(li)] != "mamba":
+                continue
+            for pname, v in poss.items():
+                if v is None or (comp == "resid" and pname in skip):
+                    continue
+                traces.append((abs(v), comp, li, pname))
+    return [t[1:] for t in sorted(traces, reverse=True)[:top_k]]
+
+
 def plot_formation(
     formation: dict,          # output of run_formation_analysis
     arch: Optional[str] = None,
@@ -324,59 +377,74 @@ def plot_formation(
     top_k: int = 4,
 ) -> plt.Figure:
     """
-    Top panel: validation accuracy over training (the behaviour).
-    One panel per corruption below it: the patching EFFECT in logit units
-    for the top_k mechanism components (ranked at the last checkpoint), with
-    the total effect of the corruption (clean − corrupted) as the ceiling.
-    A component 'has formed' when its line leaves zero and climbs towards
-    the ceiling.
+    Top row: validation accuracy over training (the behaviour).
+    One row per corruption below it: the patching EFFECT in logit units for
+    the top_k mechanism components (ranked at the last checkpoint), with the
+    total effect of the corruption (clean − corrupted) as the ceiling. A
+    component 'has formed' when its line leaves zero and climbs towards the
+    ceiling.
+
+    Left column: the whole run. Right column: zoom on the closely spaced
+    checkpoints around the jump in accuracy, where the order in which the
+    parts form can be read.
     """
     recs = formation["records"]
     steps = [r["step"] for r in recs]
     ltypes = formation["layer_types"]
     corruptions = list(recs[-1]["patch"].keys())
+    window = _dense_window(steps)
+    n_cols = 2 if window else 1
 
     fig, axes = plt.subplots(
-        1 + len(corruptions), 1, figsize=(8.2, 2.2 + 2.6 * len(corruptions)),
-        sharex=True, constrained_layout=True,
+        1 + len(corruptions), n_cols,
+        figsize=(6.0 * n_cols + 2.6, 2.2 + 2.6 * len(corruptions)),
+        sharex="col", sharey="row", squeeze=False, constrained_layout=True,
         gridspec_kw={"height_ratios": [1] + [1.5] * len(corruptions)},
     )
 
-    axes[0].plot(steps, [r["val_acc"] for r in recs], color=INK, lw=2)
-    axes[0].set_ylim(-0.05, 1.05)
-    axes[0].set_ylabel("Accuracy")
-    axes[0].set_title("Behaviour: recall accuracy at the trigger")
+    for col in range(n_cols):
+        if col == 1:
+            lo, hi = window
+            sel = [i for i, s in enumerate(steps) if lo <= s <= hi]
+        else:
+            sel = list(range(len(steps)))
+        xs = [steps[i] for i in sel]
+        mark_every = max(len(sel) // 12, 1)
 
-    for ax, corr in zip(axes[1:], corruptions):
-        # Rank mechanism traces (no 'resid') by |effect| at the last checkpoint
-        last = recs[-1]["patch"][corr]["effect"]
-        traces = []
-        for comp, layers in last.items():
-            if comp == "resid":
-                continue
-            for li, poss in layers.items():
-                for pname, v in poss.items():
-                    if v is not None:
-                        traces.append((abs(v), comp, li, pname))
-        traces = sorted(traces, reverse=True)[:top_k]
+        ax = axes[0, col]
+        ax.plot(xs, [recs[i]["val_acc"] for i in sel], color=INK, lw=2,
+                marker="o" if col == 1 else None, ms=3)
+        ax.set_ylim(-0.05, 1.05)
+        if col == 0:
+            ax.set_ylabel("Accuracy")
+            ax.set_title("Behaviour: recall accuracy at the trigger — whole run")
+        else:
+            ax.set_title(f"Zoom: the jump (steps {xs[0]:,}–{xs[-1]:,}, "
+                         f"a checkpoint every {int(np.min(np.diff(xs)))} steps)")
 
-        ax.plot(steps, [r["patch"][corr]["total_effect"] for r in recs],
-                color=INK_2, lw=1.4, label="ceiling: clean − corrupted")
-        ax.axhline(0, color=AXIS, lw=0.8)
-        for k, (_, comp, li, pname) in enumerate(traces):
-            ys = [r["patch"][corr]["effect"][comp][li][pname] for r in recs]
-            ys = [np.nan if y is None else y for y in ys]
-            ax.plot(steps, ys, ls=LINE_STYLES[k % len(LINE_STYLES)],
-                    marker=MARKERS[k % len(MARKERS)], ms=4,
-                    markevery=max(len(steps) // 12, 1),
-                    color=COMP_COLOR.get(comp, MUTED),
-                    label=f"{comp} in {_layer_tag(int(li), ltypes[int(li)])}, "
-                          f"patched at {POS_LABEL.get(pname, pname)}")
-        ax.set_ylabel("Effect of patch (logits)")
-        ax.set_title(CORRUPTION_TITLE.get(corr, corr))
-        ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5))
+        for row, corr in enumerate(corruptions, start=1):
+            ax = axes[row, col]
+            traces = _formation_traces(recs[-1]["patch"][corr]["effect"], corr,
+                                       ltypes, top_k)
+            ax.plot(xs, [recs[i]["patch"][corr]["total_effect"] for i in sel],
+                    color=INK_2, lw=1.4, label="ceiling: clean − corrupted")
+            ax.axhline(0, color=AXIS, lw=0.8)
+            for k, (comp, li, pname) in enumerate(traces):
+                ys = [recs[i]["patch"][corr]["effect"][comp][li].get(pname) for i in sel]
+                ys = [np.nan if y is None else y for y in ys]
+                name = "output" if comp == "resid" else comp
+                ax.plot(xs, ys, ls=LINE_STYLES[k % len(LINE_STYLES)],
+                        marker=MARKERS[k % len(MARKERS)], ms=4, markevery=mark_every,
+                        color=COMP_COLOR.get(comp, MUTED),
+                        label=f"{name} of {_layer_tag(int(li), ltypes[int(li)])}, "
+                              f"patched at {POS_LABEL.get(pname, pname)}")
+            if col == 0:
+                ax.set_ylabel("Effect of patch (logits)")
+                ax.set_title(CORRUPTION_TITLE.get(corr, corr))
+            if col == n_cols - 1:
+                ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5))
+        axes[-1, col].set_xlabel("Training step")
 
-    axes[-1].set_xlabel("Training step")
     fig.suptitle(f"{_arch_label(arch) if arch else formation['run_name']} — "
                  "when does each part of the circuit form?",
                  fontweight="bold", x=0.01, ha="left")
@@ -396,7 +464,9 @@ def plot_distance(
     Left  : recall accuracy vs induction distance.
     Middle: the same with the SSM memory switched off in every Mamba layer —
             a model whose line does not move does not use the state to recall.
-    Right : how strongly the state handed to the trigger depends on B.
+    Right : how much the SSM state handed to the trigger changes when B is
+            swapped for another token, relative to how much it differs
+            between unrelated sequences (largest over Mamba layers).
     Hollow markers = sequence longer than anything seen in training.
     """
     archs = _sorted_archs(sweeps.keys())
@@ -444,8 +514,9 @@ def plot_distance(
     handles, labels = ax1.get_legend_handles_labels()
     ax3.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5))
     ax2.set_title("…with SSM memory switched off")
-    ax3.set_title("Does the carried SSM state depend on B?")
-    ax3.set_ylabel("B-signal / between-sequence spread")
+    ax3.set_title("Does the SSM state reaching A₂ depend on B?")
+    ax3.set_ylabel("Change in the state when B is swapped\n"
+                   "(relative to its normal variation between sequences)")
     ax3.set_ylim(bottom=0)
 
     fig.suptitle("Memory limits of in-context recall  "
@@ -485,22 +556,28 @@ def plot_pathway_ablation(
             ys = [next((r["accuracy"] for r in res
                         if r["layers"] == ls and r["condition"] == cond), np.nan)
                   for ls in layer_sets]
-            ax.bar(np.arange(len(layer_sets)) + (k - 1.5) * w, ys, w * 0.86,
-                   color=PATHWAY_COLOR[cond], label=PATHWAY_LABEL[cond])
+            xs = np.arange(len(layer_sets)) + (k - 1.5) * w
+            ax.bar(xs, ys, w * 0.86, color=PATHWAY_COLOR[cond], label=PATHWAY_LABEL[cond])
+            # A bar near zero is invisible: write its value instead
+            for x, y in zip(xs, ys):
+                if np.isfinite(y) and y < 0.1:
+                    ax.text(x, y + 0.02, f"{y:.0%}", ha="center", va="bottom",
+                            fontsize=7, color=INK_2, rotation=90)
         if chance:
-            ax.axhline(chance, color=AXIS, lw=1)
-            ax.text(0.01, chance + 0.015, "chance", transform=ax.get_yaxis_transform(),
-                    fontsize=8, color=MUTED)
+            ax.axhline(chance, color=INK_2, lw=1, ls=":", label="chance (1/64)")
         ax.set_xticks(range(len(layer_sets)))
         ax.set_xticklabels(
-            [f"L{ls[0]} only" if len(ls) == 1 else "all Mamba\nlayers" for ls in layer_sets]
+            [f"L{ls[0]}\nonly" if len(ls) == 1 else "all\nMamba" for ls in layer_sets]
         )
         ax.set_ylim(0, 1.08)
         ax.grid(axis="x", visible=False)
         ax.set_title(_arch_label(arch))
     axes[0].set_ylabel("Recall accuracy")
-    axes[-1].legend(loc="center left", bbox_to_anchor=(1.01, 0.5),
-                    title="Ablated in the named layer(s)")
+    handles, labels = axes[-1].get_legend_handles_labels()
+    order = sorted(range(len(labels)), key=lambda i: labels[i].startswith("chance"))
+    axes[-1].legend([handles[i] for i in order], [labels[i] for i in order],
+                    loc="center left", bbox_to_anchor=(1.01, 0.5),
+                    title="Switched off in the named layer(s)")
     fig.suptitle("Which cross-position pathway of the Mamba block does recall need?",
                  fontweight="bold", x=0.01, ha="left")
     _save(fig, save_path)
@@ -511,34 +588,53 @@ def plot_probe_decoding(
     analyses: dict[str, dict],     # arch → analysis dict (needs 'probe')
     save_path: Optional[str] = None,
 ) -> plt.Figure:
-    """Cross-validated accuracy of decoding B's identity from the full SSM
-    state, at four read positions, one line per Mamba layer."""
-    fig, axes, archs = _arch_panels(analyses, 4.3, 3.8)
+    """Cross-validated accuracy of decoding B's identity from the SSM state at
+    four positions, one line per Mamba layer. Top row: the state read with
+    the trigger's read key (what the trigger step would retrieve). Bottom
+    row: the whole state with no key, which misses B once other tokens have
+    been written on top of it (see analyze.probe_state)."""
+    archs = _sorted_archs(analyses.keys())
+    reads = [r for r in ("keyed", "full")
+             if any(p.get("read", "full") == r for a in archs for p in analyses[a]["probe"])]
+    row_title = {
+        "keyed": "Read with the trigger's key — what A₂ would retrieve",
+        "full": "Whole state, no key",
+    }
+    fig, axes = plt.subplots(len(reads), len(archs),
+                             figsize=(4.3 * len(archs) + 1.2, 3.4 * len(reads) + 0.6),
+                             sharey=True, sharex=True, squeeze=False,
+                             constrained_layout=True)
     names = ["before A₁\n(control)", "at B", "midway", "just\nbefore A₂"]
-    for ax, arch in zip(axes, archs):
-        probes = analyses[arch]["probe"]
-        positions = sorted({p["position"] for p in probes})
-        layers = sorted({p["layer"] for p in probes})
-        xs = np.arange(len(positions))
-        for k, li in enumerate(layers):
-            acc = {p["position"]: p["accuracy"] for p in probes if p["layer"] == li}
-            ax.plot(xs, [acc.get(p, np.nan) for p in positions],
-                    color=SLOTS[k % len(SLOTS)], marker=MARKERS[k % len(MARKERS)],
-                    ls=LINE_STYLES[k % len(LINE_STYLES)], label=f"Mamba L{li}")
-        chance = probes[0]["chance"] if probes else None
-        if chance:
-            ax.axhline(chance, color=AXIS, lw=1)
-            ax.text(0.01, chance + 0.015, "chance", transform=ax.get_yaxis_transform(),
-                    fontsize=8, color=MUTED)
-        ax.set_xticks(xs)
-        ax.set_xticklabels(names if len(positions) == len(names)
-                           else [f"pos {p}" for p in positions])
-        ax.set_xlabel("Position where the state is read")
-        ax.set_ylim(-0.03, 1.05)
-        ax.set_title(_arch_label(arch))
-        ax.legend(loc="upper left")
-    axes[0].set_ylabel("Decoding accuracy of B (64-way)")
-    fig.suptitle("Can B's identity be read out of the SSM state?",
+    for row, read in enumerate(reads):
+        for col, arch in enumerate(archs):
+            ax = axes[row, col]
+            probes = [p for p in analyses[arch]["probe"] if p.get("read", "full") == read]
+            positions = sorted({p["position"] for p in probes})
+            layers = sorted({p["layer"] for p in probes})
+            xs = np.arange(len(positions))
+            for k, li in enumerate(layers):
+                acc = {p["position"]: p["accuracy"] for p in probes if p["layer"] == li}
+                ax.plot(xs, [acc.get(p, np.nan) for p in positions],
+                        color=SLOTS[k % len(SLOTS)], marker=MARKERS[k % len(MARKERS)],
+                        ls=LINE_STYLES[k % len(LINE_STYLES)], label=f"Mamba L{li}")
+            chance = probes[0]["chance"] if probes else None
+            if chance:
+                ax.axhline(chance, color=INK_2, lw=1, ls=":")
+                ax.text(0.99, chance + 0.02, "chance", ha="right",
+                        transform=ax.get_yaxis_transform(), fontsize=8, color=INK_2)
+            ax.set_xticks(xs)
+            ax.set_xticklabels(names if len(positions) == len(names)
+                               else [f"pos {p}" for p in positions])
+            ax.set_ylim(-0.03, 1.05)
+            if row == 0:
+                ax.set_title(_arch_label(arch))
+            if col == 0:
+                ax.set_ylabel(f"{row_title[read]}\n\nDecoding accuracy of B")
+            if row == len(reads) - 1:
+                ax.set_xlabel("Position where the state is read")
+            if row == 0:
+                ax.legend(loc="upper right")
+    fig.suptitle("Is B stored in the SSM state?  (64-way decoding, cross-validated)",
                  fontweight="bold", x=0.01, ha="left")
     _save(fig, save_path)
     return fig
@@ -548,32 +644,45 @@ def plot_ablation(
     analyses: dict[str, dict],     # arch → analysis dict (needs 'ablation')
     save_path: Optional[str] = None,
 ) -> plt.Figure:
-    """Accuracy after silencing the two state dims that best separate B
-    ('top') vs two random dims (control)."""
+    """Per Mamba layer: accuracy after silencing the two state dims that
+    matter most on their own ('top', ranked on separate examples) vs random
+    pairs of dims (control; bar = mean, dots = each pair)."""
     fig, axes, archs = _arch_panels(analyses, 4.3, 3.8)
     color = {"top": SLOTS[0], "random": MUTED}
+    w = 0.36
     for ax, arch in zip(axes, archs):
         res = analyses[arch]["ablation"]
-        xs = np.arange(len(res))
-        ax.bar(xs, [r["val_accuracy"] for r in res], 0.6,
-               color=[color.get(r.get("kind", "top"), SLOTS[0]) for r in res])
+        layers = sorted({r["layer"] for r in res})
+        for i, li in enumerate(layers):
+            top = [r for r in res if r["layer"] == li and r.get("kind", "top") == "top"]
+            rand = [r for r in res if r["layer"] == li and r.get("kind") == "random"]
+            if top:
+                ax.bar(i - w / 2, top[0]["val_accuracy"], w * 0.9, color=color["top"])
+                ax.text(i - w / 2, 0.03,
+                        "dims\n" + ",".join(map(str, top[0]["ablated_dims"])),
+                        ha="center", va="bottom", fontsize=7, color="white")
+            if rand:
+                accs = [r["val_accuracy"] for r in rand]
+                ax.bar(i + w / 2, np.mean(accs), w * 0.9, color=color["random"])
+                ax.plot([i + w / 2] * len(accs), accs, "o", ms=3.5, color=INK,
+                        mfc=SURFACE, mew=1)
         if res:
             base = res[0]["baseline_accuracy"]
-            ax.axhline(base, color=INK_2, lw=1)
-            ax.text(0.99, base + 0.015, "intact model", ha="right",
+            ax.axhline(base, color=INK_2, lw=1, ls=":")
+            ax.text(0.01, base + 0.015, "intact model", ha="left",
                     transform=ax.get_yaxis_transform(), fontsize=8, color=INK_2)
-        ax.set_xticks(xs)
-        ax.set_xticklabels(
-            [f"L{r['layer']}\n{r.get('kind', 'top')}\n{r['ablated_dims']}" for r in res],
-            fontsize=8,
-        )
+        ax.set_xticks(range(len(layers)))
+        ax.set_xticklabels([f"Mamba L{li}" for li in layers])
         ax.set_ylim(0, 1.12)
+        ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
         ax.grid(axis="x", visible=False)
         ax.set_title(_arch_label(arch))
     axes[0].set_ylabel("Recall accuracy after ablation")
     handles = [plt.Rectangle((0, 0), 1, 1, color=color["top"]),
-               plt.Rectangle((0, 0), 1, 1, color=color["random"])]
-    axes[-1].legend(handles, ["top-scoring state dims", "random state dims (control)"],
+               plt.Rectangle((0, 0), 1, 1, color=color["random"]),
+               plt.Line2D([], [], ls="", marker="o", ms=3.5, color=INK, mfc=SURFACE)]
+    axes[-1].legend(handles, ["2 most important dims", "2 random dims (mean)",
+                              "each random pair"],
                     loc="center left", bbox_to_anchor=(1.01, 0.5))
     fig.suptitle("Does silencing two SSM state dims break recall?",
                  fontweight="bold", x=0.01, ha="left")
@@ -582,35 +691,50 @@ def plot_ablation(
 
 
 def plot_timescales(
-    eigen: list[dict],      # EigenResult dicts for one architecture
-    arch: Optional[str] = None,
+    analyses: dict[str, dict],     # arch → analysis dict (needs 'eigen')
     save_path: Optional[str] = None,
 ) -> plt.Figure:
-    """Memory timescale τ of each state dim after training vs at
-    initialisation (same Δ). Points on the grey curve were not changed by
-    training."""
-    n = len(eigen)
-    if n == 0:
-        return plt.figure()
-    fig, axes = plt.subplots(1, n, figsize=(4.3 * n, 3.6), sharey=True,
-                             squeeze=False, constrained_layout=True)
-    for ax, er in zip(axes[0], eigen):
-        dims = np.arange(len(er["decay_timescales"]))
-        cap = 1e4      # display cap for τ = ∞
-        tr = np.minimum(np.array(er["decay_timescales"], dtype=float), cap)
-        init = np.minimum(np.array(er["init_timescales"], dtype=float), cap)
-        ax.plot(dims, init, color=MUTED, lw=1.2, marker="o", ms=5, mfc=SURFACE,
-                label="at initialisation")
-        ax.plot(dims, tr, color=SLOTS[0], lw=0, marker="o", ms=6, label="after training")
+    """How far back each Mamba layer remembers, at initialisation and after
+    training. A state dim forgets with timescale τ = 1 / (mean Δ · |A|)
+    steps; the dot is the longest-memory dim, the vertical line spans all
+    dims. Δ is the input-dependent step size, measured on real data."""
+    archs = [a for a in _sorted_archs(analyses.keys()) if analyses[a].get("eigen")]
+    fig, axes = plt.subplots(1, len(archs), figsize=(3.6 * len(archs) + 1.6, 4.0),
+                             sharey=True, squeeze=False, constrained_layout=True)
+    cap = 1e4      # display cap for τ = ∞
+    style = {"init": (MUTED, SURFACE, "at step 1 (≈ initialisation)"),
+             "trained": (SLOTS[0], SLOTS[0], "after training")}
+    for ax, arch in zip(axes[0], archs):
+        eigen = analyses[arch]["eigen"]
+        for i, er in enumerate(eigen):
+            for k, (key, field) in enumerate([("init", "init_timescales"),
+                                              ("trained", "decay_timescales")]):
+                taus = np.minimum(np.array(er[field], dtype=float), cap)
+                x = i + (k - 0.5) * 0.3
+                c, fc, label = style[key]
+                ax.plot([x, x], [taus.min(), taus.max()], color=c, lw=2,
+                        solid_capstyle="round")
+                ax.plot(x, taus.max(), "o", ms=7, color=c, mfc=fc, mew=1.6,
+                        label=label if i == 0 else None)
+            d0 = er.get("init_mean_delta")
+            ax.annotate(f"Δ {d0:.3f}→{er['mean_delta']:.3f}" if d0 is not None
+                        else f"Δ {er['mean_delta']:.3f}",
+                        xy=(i, 0), xycoords=("data", "axes fraction"),
+                        xytext=(0, -30), textcoords="offset points",
+                        ha="center", va="top", fontsize=7.5, color=INK_2,
+                        annotation_clip=False)
+        ax.set_xticks(range(len(eigen)))
+        ax.set_xticklabels([f"Mamba L{er['layer']}" for er in eigen])
+        ax.set_xlim(-0.6, len(eigen) - 0.4)
         ax.set_yscale("log")
         ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
         ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-        ax.set_xlabel("State dim (longest memory first)")
-        ax.set_title(f"Mamba L{er['layer']}  (mean Δ = {er['mean_delta']:.3f})")
-        ax.legend(loc="upper right")
-    axes[0][0].set_ylabel("Memory timescale τ (steps)")
-    title = "SSM memory timescales: did training change them?"
-    fig.suptitle(f"{_arch_label(arch)} — {title}" if arch else title,
+        ax.grid(axis="x", visible=False)
+        ax.set_title(_arch_label(arch))
+    axes[0][0].set_ylabel("Memory timescale τ (tokens)")
+    axes[0][-1].legend(loc="center left", bbox_to_anchor=(1.01, 0.5))
+    fig.suptitle("How far back does each Mamba layer remember?  "
+                 "(dot = longest-memory state dim, line = range over all dims)",
                  fontweight="bold", x=0.01, ha="left")
     _save(fig, save_path)
     return fig
@@ -731,12 +855,10 @@ def make_all_figures(results_dir: str = "results", figures_dir: str = "figures")
             fig = plot(analyses, save_path=str(fdir / name), **kwargs)
             plt.close(fig)
             print(f"Saved {name}")
-        for arch, data in analyses.items():
-            if data.get("eigen"):
-                fig = plot_timescales(data["eigen"], arch=arch,
-                                      save_path=str(fdir / f"figure_timescales_{arch}.png"))
-                plt.close(fig)
-                print(f"Saved figure_timescales_{arch}.png")
+        if any(data.get("eigen") for data in analyses.values()):
+            fig = plot_timescales(analyses, save_path=str(fdir / "figure_timescales.png"))
+            plt.close(fig)
+            print("Saved figure_timescales.png")
 
 
 if __name__ == "__main__":
