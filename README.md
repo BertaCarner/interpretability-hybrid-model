@@ -3,6 +3,11 @@
 How do SSM and attention layers divide the labour of
 in-context recall (induction) in a hybrid model?
 
+> **This is Part 1.** It finds that the hybrid with a Mamba layer first
+> learns the task about 6× sooner than any other architecture.
+> [Part 2: Why does the Mamba-first hybrid learn induction sooner?](https://github.com/BertaCarner/why-mamba-first-learns-faster)
+> continues from here with the same code and results, and tests why.
+
 The task: a sequence contains a bigram `A B` once, and ends with `A` again.
 The model must predict `B`. Solving it takes two steps, and the project asks
 which layer type does each one:
@@ -209,7 +214,8 @@ moment (negative = before; seeds 42 / 43 / 44):
   initial random weights, `A₁` can already be read at `B`'s position 13–15%
   of the time, against 3–6% when attention comes first (chance is 1.6%).
   That head start is a likely reason MAMA learns about 6× sooner, but these
-  runs do not prove it is the cause.
+  runs do not prove it is the cause. [Part 2](https://github.com/BertaCarner/why-mamba-first-learns-faster)
+  tests it.
 
 ### Q3 — Memory limits
 
