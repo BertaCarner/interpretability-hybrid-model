@@ -13,6 +13,11 @@ Per seed (figures/<seed_tag>/):
 
 Across seeds (figures/):
     figure_seeds_training.png           validation accuracy vs step, one line per seed
+    figure_pieces_seeds.png             Q2  each piece of the circuit on its own (pieces.py)
+    figure_distance_seeds.png           Q3  recall vs distance, mean and range over seeds
+
+Hand-drawn (diagram.py):
+    figure_circuits.png                 which layer moves which token, per architecture
 
 Conventions: one y-axis per panel; colour follows the entity (component,
 architecture, ablation condition) and is the same in every figure; every
@@ -770,8 +775,147 @@ def plot_seed_training(
     return fig
 
 
+# Q2 across seeds: each piece of the circuit on its own (pieces.py)
+PIECE_ORDER = ["prev_token", "matching", "copying", "behaviour"]
+PIECE_COLOR = {"prev_token": SLOTS[1], "matching": SLOTS[0],
+               "copying": SLOTS[4], "behaviour": INK}
+PIECE_STYLE = {"prev_token": "--", "matching": "-", "copying": "-.", "behaviour": "-"}
+PIECE_LABEL = {
+    "prev_token": "previous token: A₁ readable where the head looks",
+    "matching": "matching: head's attention on that position",
+    "copying": "copying: answer is B when the head is made to look there",
+    "behaviour": "behaviour: recall accuracy",
+}
+
+
+def _step_reaching(steps: list[int], values: list[float], level: float) -> float | None:
+    """First step where `values` reaches `level`, linearly interpolated."""
+    for i in range(1, len(steps)):
+        if values[i] >= level > values[i - 1]:
+            f = (level - values[i - 1]) / (values[i] - values[i - 1])
+            return steps[i - 1] + f * (steps[i] - steps[i - 1])
+    return float(steps[0]) if values and values[0] >= level else None
+
+
+def pieces_onsets(pieces: dict) -> dict:
+    """For each measure, the step (relative to behaviour reaching 50%) at
+    which it is halfway from its value at the first checkpoint to its final
+    value. Negative = before the model starts to get the answer right."""
+    recs = pieces["records"]
+    steps = [r["step"] for r in recs]
+    t50 = _step_reaching(steps, [r["behaviour"] for r in recs], 0.5)
+    out: dict = {}
+    for key in PIECE_ORDER:
+        vals = [r[key] for r in recs]
+        t = _step_reaching(steps, vals, (vals[0] + vals[-1]) / 2)
+        out[key] = None if t is None or t50 is None else t - t50
+    out["t50"] = t50
+    out["start"] = {k: recs[0][k] for k in PIECE_ORDER}
+    return out
+
+
+def plot_pieces_seeds(
+    pieces: dict[str, dict[str, dict]],    # arch → seed_tag → pieces JSON
+    window: tuple[int, int] = (-1200, 900),
+    save_path: Optional[str] = None,
+) -> plt.Figure:
+    """One panel per architecture with an induction head. x = training step
+    relative to the step where recall accuracy reaches 50% in that seed, so
+    seeds line up; one thin line per seed. A measure that rises left of 0
+    forms before the model starts to answer correctly."""
+    archs = [a for a in _sorted_archs(pieces.keys()) if pieces[a]]
+    fig, axes = plt.subplots(1, len(archs), figsize=(4.6 * len(archs), 4.2),
+                             sharey=True, constrained_layout=True, squeeze=False)
+    for ax, arch in zip(axes[0], archs):
+        for tag, pc in sorted(pieces[arch].items()):
+            recs = pc["records"]
+            steps = [r["step"] for r in recs]
+            t50 = _step_reaching(steps, [r["behaviour"] for r in recs], 0.5)
+            if t50 is None:
+                continue
+            xs = [s - t50 for s in steps]
+            for key in PIECE_ORDER:
+                ax.plot(xs, [r[key] for r in recs], color=PIECE_COLOR[key],
+                        ls=PIECE_STYLE[key], lw=2.2 if key == "behaviour" else 1.6,
+                        alpha=0.9, solid_capstyle="round")
+        ax.axvline(0, color=AXIS, lw=1)
+        ax.text(0, 1.06, " recall reaches 50%", fontsize=8, color=MUTED,
+                ha="left", va="bottom")
+        ax.set_xlim(*window)
+        ax.set_ylim(-0.03, 1.12)
+        ax.set_xlabel("Training steps relative to 50% recall")
+        heads = {pc["head"]["layer"] for pc in pieces[arch].values()}
+        layer = "/".join(f"L{li}" for li in sorted(heads))
+        n = len(pieces[arch])
+        ax.set_title(f"{_arch_label(arch)}\ninduction head in {layer} attention, "
+                     f"{n} seed{'s' if n != 1 else ''}", fontsize=10)
+    axes[0][0].set_ylabel("Fraction (0 = absent, 1 = fully formed)")
+    handles = [plt.Line2D([], [], color=PIECE_COLOR[k], ls=PIECE_STYLE[k],
+                          lw=2.2 if k == "behaviour" else 1.6, label=PIECE_LABEL[k])
+               for k in PIECE_ORDER]
+    fig.legend(handles=handles, loc="lower center", ncol=2,
+               bbox_to_anchor=(0.5, -0.17))
+    fig.suptitle("Q2 — When does each piece of the circuit form?  "
+                 "Each measured on its own, one line per seed",
+                 fontweight="bold", x=0.01, ha="left")
+    _save(fig, save_path)
+    return fig
+
+
+def plot_distance_seeds(
+    sweeps: dict[str, dict[str, dict]],     # arch → seed_tag → distance JSON
+    save_path: Optional[str] = None,
+) -> plt.Figure:
+    """Recall vs distance, with and without SSM memory: the line is the mean
+    over seeds, the band the lowest to highest seed. Hollow markers =
+    longer than any training sequence."""
+    archs = _sorted_archs(sweeps.keys())
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.1), sharey=True,
+                                   constrained_layout=True)
+    any_sw = next(iter(next(iter(sweeps.values())).values()))
+    trained_len, chance = any_sw.get("trained_seq_len"), any_sw.get("chance_accuracy")
+    for ax, key in ((ax1, "accuracy"), (ax2, "accuracy_no_memory")):
+        for arch in archs:
+            runs = [sw["records"] for sw in sweeps[arch].values()]
+            if not all(r.get(key) is not None for recs in runs for r in recs):
+                continue
+            ds = [r["distance"] for r in runs[0]]
+            ys = np.array([[r[key] for r in recs] for recs in runs])   # (seeds, d)
+            c, m = ARCH_COLOR.get(arch, MUTED), ARCH_MARKER.get(arch, "o")
+            if len(runs) > 1:
+                ax.fill_between(ds, ys.min(0), ys.max(0), color=c, alpha=0.12, lw=0)
+            ax.plot(ds, ys.mean(0), color=c, lw=1.8,
+                    label=f"{_arch_label(arch)} — {len(runs)} seed(s)")
+            for r, y in zip(runs[0], ys.mean(0)):
+                ax.plot(r["distance"], y, marker=m, ms=6, color=c, mew=1.6,
+                        mfc=c if r["in_distribution"] else SURFACE)
+        ax.set_xscale("log", base=2)
+        ax.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+        ax.set_xlabel("Induction distance A₁ → A₂ (tokens)")
+        if trained_len:
+            ax.axvline(trained_len, color=AXIS, lw=1)
+            ax.text(trained_len, 1.0, " training length", transform=ax.get_xaxis_transform(),
+                    fontsize=8, color=MUTED, va="top")
+        if chance:
+            ax.axhline(chance, color=AXIS, lw=1)
+            ax.text(0.01, chance + 0.015, "chance", transform=ax.get_yaxis_transform(),
+                    fontsize=8, color=MUTED)
+    ax1.set_ylim(-0.05, 1.08)
+    ax1.set_ylabel("Recall accuracy")
+    ax1.set_title("Recall vs distance")
+    ax2.set_title("…with SSM memory switched off in every Mamba layer")
+    handles, labels = ax1.get_legend_handles_labels()
+    ax2.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5))
+    fig.suptitle("Q3 — Memory limits  (line = mean over seeds, band = lowest to "
+                 "highest seed, hollow = longer than training)",
+                 fontweight="bold", x=0.01, ha="left")
+    _save(fig, save_path)
+    return fig
+
+
 def make_seed_summary(results_dir: str = "results", figures_dir: str = "figures") -> None:
-    """figure_seeds_training.png from every results/<arch>_<seed_tag>_train_log.json."""
+    """Figures that combine seeds, from results/<arch>_<seed_tag>_train_log.json
+    and results/<seed_tag>/{pieces,distance}_<arch>.json."""
     rdir, fdir = Path(results_dir), Path(figures_dir)
     fdir.mkdir(parents=True, exist_ok=True)
     logs: dict[str, dict[str, list[dict]]] = {}
@@ -783,6 +927,17 @@ def make_seed_summary(results_dir: str = "results", figures_dir: str = "figures"
         fig = plot_seed_training(logs, save_path=str(fdir / "figure_seeds_training.png"))
         plt.close(fig)
         print("Saved figure_seeds_training.png")
+
+    for prefix, plot, name in [("pieces", plot_pieces_seeds, "figure_pieces_seeds.png"),
+                               ("distance", plot_distance_seeds, "figure_distance_seeds.png")]:
+        data: dict[str, dict[str, dict]] = {}
+        for pth in sorted(rdir.glob(f"s*/{prefix}_*.json")):
+            arch = pth.stem.replace(f"{prefix}_", "")
+            data.setdefault(arch, {})[pth.parent.name] = json.loads(pth.read_text())
+        if data:
+            fig = plot(data, save_path=str(fdir / name))
+            plt.close(fig)
+            print(f"Saved {name}")
 
 
 # ---------------------------------------------------------------------------

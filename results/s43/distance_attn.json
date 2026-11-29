@@ -1,0 +1,92 @@
+{
+  "run_name": "attn_s43",
+  "layer_pattern": "AAAA",
+  "trained_seq_len": 64,
+  "chance_accuracy": 0.015625,
+  "records": [
+    {
+      "distance": 4,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 15.87801778157552
+    },
+    {
+      "distance": 8,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 15.92948974609375
+    },
+    {
+      "distance": 12,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 15.998362630208334
+    },
+    {
+      "distance": 16,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 15.977288411458334
+    },
+    {
+      "distance": 24,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 16.019291178385416
+    },
+    {
+      "distance": 32,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 16.00959025065104
+    },
+    {
+      "distance": 48,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 16.014134318033854
+    },
+    {
+      "distance": 62,
+      "seq_len": 64,
+      "in_distribution": true,
+      "accuracy": 1.0,
+      "logit_diff": 15.833029378255208
+    },
+    {
+      "distance": 96,
+      "seq_len": 104,
+      "in_distribution": false,
+      "accuracy": 0.9233333333333333,
+      "logit_diff": 12.410267333984375
+    },
+    {
+      "distance": 128,
+      "seq_len": 136,
+      "in_distribution": false,
+      "accuracy": 0.5366666666666666,
+      "logit_diff": 7.069111429850261
+    },
+    {
+      "distance": 192,
+      "seq_len": 200,
+      "in_distribution": false,
+      "accuracy": 0.19,
+      "logit_diff": 3.008372497558594
+    },
+    {
+      "distance": 256,
+      "seq_len": 264,
+      "in_distribution": false,
+      "accuracy": 0.11333333333333333,
+      "logit_diff": 1.481657829284668
+    }
+  ]
+}

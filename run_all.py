@@ -251,7 +251,8 @@ def phase_patch(seed: int, seed_tag: str) -> None:
 
 def phase_formation(seed: int, seed_tag: str) -> None:
     from train import default_hybrid_config
-    from formation import run_formation_analysis
+    from formation import list_formation_checkpoints, run_formation_analysis
+    from pieces import run_circuit_pieces, thin_steps
 
     rdir, _ = _seed_dirs(seed_tag)
     for arch in ARCHS:
@@ -259,20 +260,36 @@ def phase_formation(seed: int, seed_tag: str) -> None:
         print("=" * 60)
         print(f"PHASE 3 — Formation {arch}")
         print("=" * 60)
-        if _up_to_date(arch, seed_tag, rdir / f"formation_{arch}.json"):
-            continue
         cfg = default_hybrid_config(vocab_size=VOCAB_SIZE, layer_pattern=ARCHS[arch])
-        try:
-            run_formation_analysis(
-                cfg, CKPTS, run_name,
-                seq_len=SEQ_LEN, vocab_size=VOCAB_SIZE,
-                patch_dist=PATCH_DIST,
-                device=DEVICE,
-                out_path=rdir / f"formation_{arch}.json",
-                max_step=N_STEPS,
-            )
-        except FileNotFoundError as e:
-            print(f"skipping {arch}: {e}")
+        if not _up_to_date(arch, seed_tag, rdir / f"formation_{arch}.json"):
+            try:
+                run_formation_analysis(
+                    cfg, CKPTS, run_name,
+                    seq_len=SEQ_LEN, vocab_size=VOCAB_SIZE,
+                    patch_dist=PATCH_DIST,
+                    device=DEVICE,
+                    out_path=rdir / f"formation_{arch}.json",
+                    max_step=N_STEPS,
+                )
+            except FileNotFoundError as e:
+                print(f"skipping {arch}: {e}")
+                continue
+
+        # Each piece of the circuit on its own (needs an attention layer)
+        pieces_out = rdir / f"pieces_{arch}.json"
+        if "A" not in ARCHS[arch] or _up_to_date(arch, seed_tag, pieces_out):
+            continue
+        log = json.loads((RESULTS / f"{run_name}_train_log.json").read_text())
+        ckpts = [(s, p) for s, p in list_formation_checkpoints(CKPTS, run_name)
+                 if s <= N_STEPS]
+        keep = set(thin_steps([s for s, _ in ckpts], log.get("formation_dense_window")))
+        run_circuit_pieces(
+            cfg, torch.load(_final_ckpt(arch, seed_tag), map_location="cpu"),
+            [(s, (lambda p=p: torch.load(p, map_location="cpu")))
+             for s, p in ckpts if s in keep],
+            run_name, seq_len=SEQ_LEN, vocab_size=VOCAB_SIZE,
+            patch_dist=PATCH_DIST, device=DEVICE, out_path=pieces_out,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +384,23 @@ def phase_analyze(seed: int, seed_tag: str) -> None:
                       dim_importance=importance)
         print(f"Saved {out}\n")
 
+    # Evidence for the circuit diagram (every architecture, attention-only too)
+    from circuit_check import circuit_evidence
+    for arch in ARCHS:
+        out = rdir / f"circuit_{arch}.json"
+        patch_files = {c: rdir / f"patch_{arch}_{c}.json" for c in ("A", "B")}
+        if not all(p.exists() for p in patch_files.values()):
+            print(f"{arch}: no patching results — circuit evidence skipped")
+            continue
+        if _up_to_date(arch, seed_tag, out):
+            continue
+        model, cfg = _load_model(arch, seed_tag)
+        ev = circuit_evidence(cfg, model.state_dict(),
+                              {c: json.loads(p.read_text()) for c, p in patch_files.items()},
+                              seq_len=SEQ_LEN, vocab_size=VOCAB_SIZE, patch_dist=PATCH_DIST)
+        out.write_text(json.dumps(ev, indent=2))
+        print(f"{arch}: recall with each layer skipped {ev['skip_accuracy']} → {out}")
+
 
 # ---------------------------------------------------------------------------
 
@@ -378,6 +412,17 @@ def phase_figures(seed: int, seed_tag: str) -> None:
     print("=" * 60)
     make_all_figures(results_dir=str(rdir), figures_dir=str(fdir))
     make_seed_summary(results_dir=str(RESULTS), figures_dir=str(FIGURES))
+
+    # The circuit diagram is only redrawn if every claim in it still holds
+    from diagram import check_claims, plot_circuits
+    failures = check_claims(RESULTS)
+    if failures:
+        print(f"\nWARNING: {len(failures)} claim(s) in diagram.py do not hold for "
+              "these results; figure_circuits.png was not updated:")
+        print("\n".join(failures))
+    else:
+        plot_circuits(str(FIGURES / "figure_circuits.png"))
+        print("Saved figure_circuits.png (all diagram claims hold)")
 
 
 if __name__ == "__main__":
