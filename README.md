@@ -76,24 +76,37 @@ of steps at chance; pure Mamba climbs more slowly. The big difference is
 
 ![Diagram of the circuit in each architecture](figures/figure_circuits.png)
 
-This diagram is drawn by hand from the evidence below. Each row is a layer,
-and each arrow shows information moving from one position in the sequence to
-another. Solving the task takes two moves:
+Each row is a layer. An arrow shows information moving from one position in
+the sequence to another; a loop shows a layer working on a position using
+only that position. Solving the task takes two moves:
 
 1. **Previous token** (orange): copy `A₁` into the position of `B`, so that
    `B`'s position carries the label "comes after `A`". In both hybrids a
    Mamba convolution does this. It only looks at the last 3 tokens, which is
-   exactly what this step needs. In pure attention, a dedicated attention
-   head does the same job.
+   exactly what this step needs. In pure attention, an attention head does
+   the same job.
 2. **Induction** (blue): at the final `A`, an attention head searches the
    sequence for a position labelled "after `A`", finds `B`, and copies it to
    the output.
 
-The two hybrids use the same circuit in different layers. When the Mamba
-layer comes first (MAMA), the very next attention layer can be the induction
-head. When attention comes first (AMAM), the first attention layer has
-nothing to search for yet, so the induction head is the second attention
-layer.
+The two hybrids use the same circuit in different layers. In AMAM the
+convolution that does the previous-token step is in L1, so the induction
+head is the attention layer after it, L2. Its first attention layer is still
+needed: it works on `A₁` and `B` in their own positions before the
+convolution moves `A₁` across.
+
+Some layers end up with no role. In MAMA and AAAA, the attention layer just
+above the induction head (L3 and L2) only looks at the final position
+itself: it strengthens an answer that is already there, and recall stays at
+100% without it.
+
+The layout is drawn by hand, but each arrow, loop and note is checked
+against the data. [`diagram.py`](diagram.py) lists the evidence for each one
+(patching, attention pattern, recall with the layer skipped) and the seeds it
+must hold in, and refuses to draw the figure if any check fails.
+The evidence is computed by [`circuit_check.py`](circuit_check.py) and stored
+in `results/<seed>/circuit_<arch>.json`. The footnotes give the per-seed
+variations.
 
 **Evidence 1: activation patching** (seed 42)
 
@@ -130,6 +143,24 @@ some recall survives without the convolution, so another path does part of
 the previous-token step; in seed 43 patching shows its first attention layer
 moving part of `A₁` to `B`. Pure Mamba needs both pathways, and every one of
 its layers contributes part of the effect.
+
+**Evidence 3: skipping a whole layer**
+
+Recall when one layer is skipped altogether (the block passes its input on
+unchanged), seeds 42 / 43 / 44:
+
+| Model | L0 | L1 | L2 | L3 |
+|---|---|---|---|---|
+| MAMA | 1 / 1 / 1% | 0 / 1 / 1% | 100 / 100 / 100% | 100 / 100 / 100% |
+| AMAM | 3 / 1 / 1% | 35 / 91 / 2% | 2 / 2 / 1% | 100 / 100 / 100% |
+| AAAA | 2 / 1 / 2% | 1 / 2 / 0% | 100 / 100 / 100% | 100 / 100 / 100% |
+| MMMM | 2 / 3 / 2% | 9 / 46 / 64% | 52 / 43 / 86% | 94 / 5 / 7% |
+
+The hybrids and pure attention need the layers of their circuit (L0 and L1
+in MAMA and AAAA; L0, L1 and L2 in AMAM, though seed 43 can do without L1)
+and nothing above them. Pure Mamba needs L0 and the layer
+whose state carries the pair (L1 in seed 42, L3 in seeds 43 and 44), and the
+rest help part of the way.
 
 ### Q2 — When each piece forms
 
@@ -238,11 +269,16 @@ Outputs are kept per seed, so seeds never overwrite each other:
 ```
 results/checkpoints/            model checkpoints (final, best, formation/)
 results/<arch>_s42_train_log.json
-results/s42/                    patch, formation, pieces, distance, analysis JSON
+results/s42/                    patch, formation, pieces, distance, analysis, circuit JSON
 figures/s42/                    all figures for that seed
 figures/figure_seeds_training.png, figure_*_seeds.png   figures that combine every seed
 figures/figure_circuits.png     hand-drawn circuit diagram (python diagram.py)
 ```
+
+The repository includes the results of the three-seed run that the
+Results section describes (`results/`, without the checkpoints and the
+large `formation_*.json` files), so `python run_all.py --phase figures
+--seeds 42 43 44` and `python diagram.py` rebuild the figures without a GPU.
 
 Every analysis loads the **final** checkpoint, so all architectures are
 analysed after the same number of training steps. The seed sets both the
@@ -381,8 +417,9 @@ much it varies between unrelated sequences.
 - `pieces.py`: Q2: each piece of the induction circuit measured on its own across checkpoints.
 - `distance.py`: Q3: distance sweep, with and without SSM memory.
 - `analyze.py`: memory timescales, decoding probes, state-dim and pathway ablations.
+- `circuit_check.py`: evidence for the circuit diagram (recall with each layer skipped, attention patterns, patching cells).
 - `figures.py`: all figures computed from results.
-- `diagram.py`: the hand-drawn circuit diagram (`figures/figure_circuits.png`).
+- `diagram.py`: the circuit diagram (`figures/figure_circuits.png`); checks every element against the evidence before drawing.
 - `val_profile.py`: per-distance accuracy table for one checkpoint.
 
 ## Limitations

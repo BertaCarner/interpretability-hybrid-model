@@ -384,6 +384,23 @@ def phase_analyze(seed: int, seed_tag: str) -> None:
                       dim_importance=importance)
         print(f"Saved {out}\n")
 
+    # Evidence for the circuit diagram (every architecture, attention-only too)
+    from circuit_check import circuit_evidence
+    for arch in ARCHS:
+        out = rdir / f"circuit_{arch}.json"
+        patch_files = {c: rdir / f"patch_{arch}_{c}.json" for c in ("A", "B")}
+        if not all(p.exists() for p in patch_files.values()):
+            print(f"{arch}: no patching results — circuit evidence skipped")
+            continue
+        if _up_to_date(arch, seed_tag, out):
+            continue
+        model, cfg = _load_model(arch, seed_tag)
+        ev = circuit_evidence(cfg, model.state_dict(),
+                              {c: json.loads(p.read_text()) for c, p in patch_files.items()},
+                              seq_len=SEQ_LEN, vocab_size=VOCAB_SIZE, patch_dist=PATCH_DIST)
+        out.write_text(json.dumps(ev, indent=2))
+        print(f"{arch}: recall with each layer skipped {ev['skip_accuracy']} → {out}")
+
 
 # ---------------------------------------------------------------------------
 
@@ -395,6 +412,17 @@ def phase_figures(seed: int, seed_tag: str) -> None:
     print("=" * 60)
     make_all_figures(results_dir=str(rdir), figures_dir=str(fdir))
     make_seed_summary(results_dir=str(RESULTS), figures_dir=str(FIGURES))
+
+    # The circuit diagram is only redrawn if every claim in it still holds
+    from diagram import check_claims, plot_circuits
+    failures = check_claims(RESULTS)
+    if failures:
+        print(f"\nWARNING: {len(failures)} claim(s) in diagram.py do not hold for "
+              "these results; figure_circuits.png was not updated:")
+        print("\n".join(failures))
+    else:
+        plot_circuits(str(FIGURES / "figure_circuits.png"))
+        print("Saved figure_circuits.png (all diagram claims hold)")
 
 
 if __name__ == "__main__":

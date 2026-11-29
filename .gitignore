@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 results/checkpoints/
+
+# Large per-checkpoint patching output (2-4 MB each); its figures are in figures/<seed>/
+results/s*/formation_*.json
