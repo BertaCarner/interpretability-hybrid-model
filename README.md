@@ -53,8 +53,8 @@ The per-seed figures are in [`figures/s42`](figures/s42),
   without it; AMAM changes less.
 - **Without attention, the SSM state does the whole job**, as a key–value
   memory: it stores the pair `A → B` and the final `A` reads `B` back out.
-  Pure Mamba is the slowest to learn the task fully, but on average it
-  recalls furthest beyond the training length.
+  Pure Mamba is the slowest to learn the task fully, but at the longest
+  distance tested (4× the training length) it recalls best on average.
 
 ### How fast each model learns
 
@@ -235,7 +235,9 @@ the lowest to the highest seed.
 - Beyond it, everything degrades. Pure attention degrades fastest. The
   hybrids' memory, unused before, now helps: MAMA loses 16 to 24 points at
   distance 192 without it.
-- Pure Mamba degrades the least on average, but varies a lot between seeds.
+- At 2× the training length MAMA holds up best (92% on average, against
+  89% for pure Mamba). At 4× (256 tokens) pure Mamba does: 59% on average
+  against 44% for MAMA, but it varies a lot between seeds (35% to 84%).
 
 ### Pure Mamba: the state as a key–value memory (seed 42)
 
